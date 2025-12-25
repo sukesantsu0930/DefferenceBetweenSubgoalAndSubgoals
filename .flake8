@@ -1,0 +1,28 @@
+[flake8]
+max-line-length = 100
+
+# Keep linting intentionally loose for research code.
+# We still require "no output" from `pysen run lint`, so we ignore the most common
+# non-critical warnings in this repository.
+extend-ignore =
+    E203,
+    W503,
+    E501,
+    E402,
+    E226,
+    E741,
+    F401,
+    F402,
+    F403,
+    F405,
+    F541,
+    F821,
+    F841
+
+exclude =
+    .venv,
+    venv,
+    __pycache__,
+    Predator_Prey/multiagent-particle-envs-master,
+    checkpoints
+

@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.Python
+.venv/
+venv/
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
+
+# Logs
+*.log
+run.log
+
+# Experiment outputs / checkpoints (usually huge)
+**/checkpoints/
+**/checkpoints/**
+**/*.ckpt
+**/*.pt
+**/*.pth
+
+# Optional: common ML tooling
+wandb/
+mlruns/
+tensorboard/
+lightning_logs/
+

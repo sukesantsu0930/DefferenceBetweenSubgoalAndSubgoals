@@ -1,0 +1,10 @@
+torch>=2.2.0
+numpy>=1.24.0
+# Old OpenAI MPE environment depends on very old gym API (with gym.spaces.prng, etc.)
+gym==0.18.3
+gymnasium>=0.29.0
+pettingzoo[mpe]>=1.24.0
+hdbscan>=0.8.33
+tqdm>=4.66.0
+matplotlib>=3.8.0
+

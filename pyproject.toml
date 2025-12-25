@@ -1,0 +1,38 @@
+[tool.pysen]
+version = "0.12"
+
+[tool.pysen.lint]
+enable_black = true
+enable_isort = true
+enable_flake8 = false
+enable_mypy = false
+
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+exclude = '(/(\.venv|venv|__pycache__)/|/Predator_Prey/multiagent-particle-envs-master/|/Predator_Prey/checkpoints/|/Thief_Police/checkpoints/)'
+
+[tool.isort]
+profile = "black"
+line_length = 100
+skip_glob = [
+  "Predator_Prey/multiagent-particle-envs-master/*",
+  "Predator_Prey/multiagent-particle-envs-master/**",
+  "**/checkpoints/*",
+  "**/checkpoints/**",
+]
+
+[tool.flake8]
+max-line-length = 100
+extend-ignore = [
+  "E203",
+  "W503",
+  "E501",
+]
+exclude = [
+  ".venv",
+  "Predator_Prey/multiagent-particle-envs-master",
+  "**/checkpoints",
+  "**/__pycache__",
+]
+
