@@ -28,3 +28,7 @@ mlruns/
 tensorboard/
 lightning_logs/
 
+# Experiment / analysis outputs (do not commit)
+Predator_Prey/experiments_outputs/
+Predator_Prey/pretraining_viz_outputs/
+Predator_Prey/rollout_viz_outputs/

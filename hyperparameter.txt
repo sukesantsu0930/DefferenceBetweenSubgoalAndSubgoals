@@ -1,0 +1,278 @@
+================================================================================
+Predator-Prey フレームワーク ハイパーパラメータ一覧
+================================================================================
+
+このファイルは、Predator-Preyフレームワークで使用される主要なハイパーパラメータを
+整理したものです。
+
+================================================================================
+1. PPO (Proximal Policy Optimization) 関連
+================================================================================
+
+【PPOConfig (Predator_Prey/tsom/algorithms/ppo.py)】
+- gamma (割引率): 0.99
+- lam (GAEパラメータ): 0.95
+- clip_ratio (PPOクリッピング比率): 0.2
+- learning_rate (学習率): 3e-4
+- train_iters (PPO更新回数): 4
+- target_kl (KLダイバージェンス目標値): 0.01
+- value_coef (価値関数損失係数): 0.5
+- entropy_coef (エントロピー係数): 0.01
+- gradient_clip_norm (勾配クリッピング): 0.5
+
+================================================================================
+2. 学習設定
+================================================================================
+
+【本学習 (train_phase1_mp.py)】
+- num_iterations (反復回数): 3125
+- episodes_per_worker (ワーカーあたりのエピソード数): 4
+- num_workers (並列ワーカー数): 4
+- total_episodes (総エピソード数): 50,000 (3125 * 4 * 4)
+- seed (乱数シード): 0
+- device (デバイス): "cuda" (デフォルト)
+
+【ベースモデル学習 (train_base_model_shared.py)】
+- num_iterations: 2813
+- episodes_per_worker: 4
+- num_workers: 4
+- total_episodes: 45,000 (2813 * 4 * 4 ≈ 45,000)
+- seed: 0
+
+【バッチサイズ・バッファ設定】
+- buffer_capacity (リプレイバッファ容量): 5000
+- env_model_batch_size (環境モデル学習用バッチサイズ): 64
+- batch_size (PPO用バッチサイズ): 64
+
+【チェックポイント設定】
+- checkpoint_interval (チェックポイント保存間隔): 5000 エピソード
+
+================================================================================
+3. 環境設定
+================================================================================
+
+【環境パラメータ】
+- max_steps_per_episode (エピソード最大ステップ数): 200
+- n_predators (捕食者数): 1 (デフォルト、環境により異なる)
+
+【状態・行動空間】
+- state_dim: 環境依存 (OpenAIMPEPredatorPreyEnvから取得)
+- prey_action_dim: 環境依存 (preyの行動空間次元)
+- opp_action_dim: 環境依存 (predatorの行動空間次元)
+- goal_dim: state_dim (目標状態は状態空間内)
+
+================================================================================
+4. Goal推論関連 (Goal Inference)
+================================================================================
+
+【GoalInferenceConfig (Predator_Prey/tsom/algorithms/goal_inference.py)】
+- rollout_depth (ロールアウト深度): 5
+- num_rollouts (ロールアウト数): 32
+- K_goal_max (最大ゴールクラスタ数): 5
+- multimodal (多峰モード): False (uniモード) / True (multiモード)
+
+【HDBSCANクラスタリング】
+- min_cluster_size (最小クラスタサイズ): 5 (デフォルト)
+- min_samples (最小サンプル数): min_cluster_sizeと同じ値に強制
+- hdbscan_h (HDBSCANパラメータh): 5 (デフォルト)
+  ※ min_cluster_size = min_samples = h の関係が強制される
+
+【Warmup設定】
+- E_warmup (Warmupエピソード数): 45,000 (uni/multiモード、初期学習時)
+  ※ Warmup期間中は c=0 のみを使用し、GoalInferenceをスキップ
+- E_warmup: 0 (base_model_ckpt指定時、または追加学習時)
+
+================================================================================
+5. モデルアーキテクチャ
+================================================================================
+
+【PreyPolicy (π_θ(a^self | s, c))】
+- hidden_dims: (64, 32)
+- 入力: [state_dim + goal_dim]
+- 出力: [action_dim]
+
+【PreyPolicyConditional (π_θ_cond(a^self | s, a^opp))】
+- hidden_dims: (64, 32)
+- 入力: [state_dim + opp_action_dim * n_predators]
+- 出力: [action_dim]
+
+【PreyPolicyUnconditional (π(a^self | s))】
+- hidden_dims: (64, 32)
+- 入力: [state_dim]
+- 出力: [action_dim]
+
+【OpponentPolicyModel (π_φ^{opp}(a^opp | s))】
+- hidden_dims: (64, 32)
+- 入力: [state_dim]
+- 出力: [action_dim] (単一predator) または [n_predators, action_dim] (複数predator)
+
+【DynamicsModel (Γ_ζ(s, a^self, a^opp) -> s')】
+- hidden_dims: (64, 32)
+- 入力: [state_dim + self_action_dim + opp_action_dim * n_predators]
+- 出力: [state_dim]
+
+【GoalInferenceNet (η_ϑ(τ_{0:t}) -> ĉ_t)】
+- hidden_size (GRU隠れ層サイズ): 64
+- num_layers (GRU層数): 1
+- 入力: [state_dim + opp_action_dim * n_predators] (シーケンス)
+- 出力: [goal_dim] (= state_dim)
+
+【PPOValueNet (V(s))】
+- hidden_dims: (64, 32)
+- 入力: [state_dim]
+- 出力: [1] (スカラー価値)
+
+================================================================================
+6. 最適化設定
+================================================================================
+
+【PPO最適化】
+- optimizer: Adam
+- learning_rate: 3e-4 (PPOConfigから)
+- gradient_clip_norm: 0.5
+
+【環境モデル最適化】
+- opponent_model optimizer: Adam
+- opponent_model learning_rate: 1e-3
+- dynamics optimizer: Adam
+- dynamics learning_rate: 1e-3
+- goal_net optimizer: Adam
+- goal_net learning_rate: 1e-3
+
+【損失関数】
+- opponent_model loss: NLL Loss (Negative Log Likelihood)
+- dynamics loss: 0.5 * MSE (Mean Squared Error)
+- goal_net loss: MSE
+
+================================================================================
+7. 実験・評価設定
+================================================================================
+
+【評価設定 (eval_tsom_returns.py)】
+- num_eval_episodes: 200
+- max_steps_per_episode: 200
+
+【可視化設定 (visualize_rollouts.py)】
+- rollout_depth: 5
+- num_rollouts: 32
+- representative_rollouts: 8
+- K_goal_max: 5
+- hdbscan_h: 5
+- dpi: 150
+- video_fps: 20
+
+【実験設定 (run_experiments.py)】
+- Experiment A:
+  - num_scenarios: 200
+  - rollout_depth: 5
+  - num_rollouts: 32
+  - K_goal_max: 5
+  - hdbscan_h: 5
+  - num_visualize: 10
+  - max_steps: 200
+
+- Experiment B:
+  - num_scenarios: 200
+  - rollout_depth: 5
+  - num_rollouts: 32
+  - K_goal_max: 5
+  - h_values: None (デフォルト、リスト指定可能)
+  - num_visualize: 10
+  - jobs (並列度): 1
+
+- Experiment C:
+  - num_scenarios: 1000
+  - max_steps: 200
+
+================================================================================
+8. その他の設定
+================================================================================
+
+【ログ設定】
+- log_every_episodes: デフォルトは num_workers * episodes_per_worker
+- ログスケジュール: エピソード1000、その後2500エピソードごと
+
+【マルチプロセッシング】
+- worker_queue_timeout_s: 600秒
+- start_method: "spawn"
+
+【固定オポーネントセット】
+- opponent_set_dir: "checkpoints/fixed_opponents" (デフォルト)
+- training set: 学習用固定オポーネント
+- test set: 評価用固定オポーネント
+
+【チェックポイント保存】
+- デフォルトパス:
+  - 本学習: "checkpoints/main_training/{mode}/latest"
+  - ベースモデル: "checkpoints/main_training/base_shared/latest"
+- 保存間隔: 5000エピソードごと
+
+================================================================================
+9. モード別設定
+================================================================================
+
+【cond (action-conditioned) モード】
+- 使用モデル: PreyPolicyConditional
+- Goal推論: 不要
+- Dynamics: 不要
+- GoalNet: 不要
+- OpponentModel: 使用 (意思決定時の予測に使用)
+
+【uni (unimodal) モード】
+- 使用モデル: PreyPolicy
+- Goal推論: 使用 (最大重みクラスタのみ選択)
+- Dynamics: 使用
+- GoalNet: 使用
+- OpponentModel: 使用
+- Warmup: 45,000エピソード (初期学習時)
+
+【multi (multimodal) モード】
+- 使用モデル: PreyPolicy
+- Goal推論: 使用 (複数クラスタからサンプリング)
+- Dynamics: 使用
+- GoalNet: 使用
+- OpponentModel: 使用
+- Warmup: 45,000エピソード (初期学習時)
+
+【uncond (unconditional) モード】
+- 使用モデル: PreyPolicyUnconditional
+- Goal推論: 不要
+- Dynamics: 不要
+- GoalNet: 不要
+- OpponentModel: 不要
+
+================================================================================
+10. 注意事項
+================================================================================
+
+1. HDBSCANパラメータ:
+   - min_cluster_size = min_samples = h の関係が強制される
+   - --hdbscan_min_samples は非推奨（無視される）
+
+2. Goal推論:
+   - uni/multiモードでは、Warmup期間中はGoal推論をスキップし、c=0を使用
+   - base_model_ckpt指定時は、Warmup期間を0に設定可能
+
+3. バッファ:
+   - リプレイバッファは環境モデル（opponent model, dynamics, goal_net）の
+     学習に使用される
+   - PPO更新はon-policyデータを使用（バッファからサンプリングしない）
+
+4. モデルアーキテクチャ:
+   - すべてのポリシーネットワークは MLP[64, 32] を使用
+   - Value networkも MLP[64, 32] を使用
+   - GoalInferenceNetは GRU(64) を使用
+
+5. 学習率:
+   - PPO: 3e-4
+   - 環境モデル: 1e-3
+
+================================================================================
+更新履歴
+================================================================================
+
+作成日: 2025-01-14
+ソースコードベース: DefferenceBetweenSubgoalAndSubgoals/Predator_Prey/
+
+================================================================================
+

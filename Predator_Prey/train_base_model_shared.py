@@ -252,6 +252,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
+        "--log_every_episodes",
+        type=int,
+        default=None,
+        help=(
+            "Console/logging frequency (episodes). If set, overrides default "
+            "(num_workers * episodes_per_worker)."
+        ),
+    )
+    parser.add_argument(
         "--ckpt_dir",
         type=str,
         default=str(
@@ -368,10 +377,15 @@ def main() -> None:
         args.num_iterations * args.episodes_per_worker * args.num_workers
     )
     start_time = time.time()
-    # Logging schedule:
-    # - log once at episode 1000
-    # - then log every 2500 episodes
-    next_log_episode = 1000
+    # Logging schedule: align to one iteration worth of episodes by default
+    default_log_every = int(args.num_workers) * int(args.episodes_per_worker)
+    if default_log_every <= 0:
+        default_log_every = 1
+    if args.log_every_episodes is not None and args.log_every_episodes > 0:
+        log_every_episodes = int(args.log_every_episodes)
+    else:
+        log_every_episodes = default_log_every
+    next_log_episode = log_every_episodes
     checkpoint_interval = 5000
     last_checkpoint_episode = 0
     checkpoint_counter = 0
@@ -629,9 +643,11 @@ def main() -> None:
             opp_nll_avg = (
                 (opp_loss_sum / max(1, opp_loss_count)) if opp_loss_count > 0 else 0.0
             )
-            dyn_mse_avg = (
+            # Note: loss_dyn is defined as 0.5 * MSE, so convert back to MSE for logging.
+            dyn_mse_half = (
                 (dyn_loss_sum / max(1, dyn_loss_count)) if dyn_loss_count > 0 else 0.0
             )
+            dyn_mse_avg = 2.0 * float(dyn_mse_half)
             opp_acc = (
                 (opp_acc_correct / max(1, opp_acc_total)) if opp_acc_total > 0 else 0.0
             )
@@ -671,11 +687,7 @@ def main() -> None:
             opp_acc_total = 0
             dyn_loss_sum = 0.0
             dyn_loss_count = 0
-            # Schedule next log: 1000 then every 2500
-            if next_log_episode == 1000:
-                next_log_episode = 1000 + 2500
-            else:
-                next_log_episode += 2500
+            next_log_episode += log_every_episodes
 
         # Save checkpoint
         if episodes_done - last_checkpoint_episode >= checkpoint_interval:

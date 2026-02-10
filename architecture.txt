@@ -19,7 +19,14 @@
 
 相手：
     Predator, Police
-    ν 個の異なる固定方策を持つエージェント集合
+    ν 個の異なる固定方策を持つエージェント集合（fixed opponents）
+
+    ※現行実装（Predator–Prey）では opponent set は事前生成し，
+      以降の本学習では固定して使用する（学習中に更新しない）。
+    ※現在のセットサイズ（Predator–Prey）：
+      - training: 8 体（seed 0..7 の終端方策）
+      - test: 2 体（seed 8..9 の終端方策）
+      - validation: 0 体（ディレクトリのみ）
 
 
 ================================
@@ -49,6 +56,37 @@ target state opponent modeling は，
   エピソード中は固定される。
 
 - 各時点で Prey が直面している相手方策は常に 1 つである。
+
+
+================================
+■ Phase 0: fixed opponents（事前生成）
+================================
+
+Predator–Prey では，本学習（base/uncond/cond/uni/multi）の前に，
+固定 opponent set（Predator 側方策集合）を生成して保存する。
+
+生成スクリプト：
+    Predator_Prey/create_fixed_opponent_set.py
+
+出力（現行）：
+    checkpoints/pretraining/
+      fixed_opponents/{training,validation,test}/seed{seed}_final.pt
+      simple_ppo_prey/{training,validation,test}/seed{seed}_final.pt
+
+生成時の対戦設定（現行）：
+    - Predator（opponent）: PPO で学習する π^{opp}(a^opp | s)
+    - Prey: 「単純な PPO エージェント」 π^{prey}(a^self | s)（= unconditional policy）
+      ※状態アクセスは使わず，観測ベクトル s のみから行動する。
+
+この Phase 0 の目的：
+    - 本学習で使用する「それなりに妥当な」固定 Predator 方策集合を用意する。
+    - ランダム Prey 相手で学習した opponent が退化しやすい問題を避け，
+      より一貫した相互作用（追跡・逃避）を形成する。
+
+RPG（Reward Randomization, opponent側の報酬ランダム化）：
+    create_fixed_opponent_set.py では seed ごとに報酬重み w をサンプルし，
+    opponent（Predator）側の報酬を surrogate として重み付けする。
+    目的は「同じ環境でも異なる戦略へ誘導される」多様性の確保である。
 
 - 同一の相手方策の下でも，
   ロールアウトにより得られる将来状態集合は
@@ -139,17 +177,17 @@ Note:
 
 
 ================================
-■ HDBSCAN パラメータ（追加学習で18通りスイープ）
+■ HDBSCAN パラメータ（追加学習で h=2..10 をスイープ）
 ================================
 
 - ロールアウトで得た終端状態集合 S_T を HDBSCAN でクラスタリングし，将来状態候補 {c_j} を得る。
 - 最大クラスタ数は K_goal_max = 5 とする。
-- 本実験では以下の18通りの組み合わせを用いて追加学習を行う：
+- 本実験では以下の h を用いて追加学習を行う（計 9 run / mode）：
 
-    mpts (= min_samples) ∈ {3, 4, 5, 6, 7, 9}
-    min_cluster_size     ∈ {mpts, 2*mpts, 3*mpts}
+    h ∈ {2,3,4,5,6,7,8,9,10}
+    min_cluster_size = min_samples = h
 
-  各 h = (mpts, min_cluster_size) を固定して，追加学習（5,000エピソード）を1 run とする。
+  各 h を固定して，追加学習（5,000エピソード）を1 run とする。
 
 
 ================================
@@ -163,17 +201,23 @@ Note:
     - 50,000 エピソード実行
     - モデル初期化・学習・保存は独立
 
-2. 単峰モード（HDBSCANスイープ：18通り）
+2. 無条件方策モード（検証用）
+    π_θ = π(a | s)
+    - 50,000 エピソード実行（新規）
+    - 目的：ウォームアップ方策 π(a | s, c=0) が通常の π(a | s) と比べて性能的に遜色ないかを実測する
+      （c=0 を「情報なしの基準条件」として扱う設計の妥当性チェック）
+
+3. 単峰モード（HDBSCANスイープ：9通り）
     π_θ = π_θ_uni(a | s, c)
     - 最初の 45,000 エピソードは共通ベースモデル（c = 0 で学習）
-    - 残りの 5,000 エピソードは，HDBSCANパラメータ h を固定した追加学習を18通り実行する
-      （単峰モードは 18 個の学習済み方策 {π_θ_uni^{(h)}} を生成）
+    - 残りの 5,000 エピソードは，HDBSCANパラメータ h を固定した追加学習を9通り実行する
+      （単峰モードは 9 個の学習済み方策 {π_θ_uni^{(h)}} を生成）
 
-3. 多峰モード（HDBSCANスイープ：18通り）
+4. 多峰モード（HDBSCANスイープ：9通り）
     π_θ = π_θ_multi(a | s, c)
     - 最初の 45,000 エピソードは共通ベースモデル（c = 0 で学習）
-    - 残りの 5,000 エピソードは，HDBSCANパラメータ h を固定した追加学習を18通り実行する
-      （多峰モードは 18 個の学習済み方策 {π_θ_multi^{(h)}} を生成）
+    - 残りの 5,000 エピソードは，HDBSCANパラメータ h を固定した追加学習を9通り実行する
+      （多峰モードは 9 個の学習済み方策 {π_θ_multi^{(h)}} を生成）
 
 注意：
 - 単峰・多峰モードは最初の 45,000 エピソードで共通のベースモデルを使用
@@ -211,12 +255,12 @@ Note:
 
   2. HDBSCAN パラメータの模索（変更）
      - 旧：ログ可視化で手動調整
-     - 新：追加学習（5,000エピソード）を，18通りのパラメータ組 h ごとに別runとして実行し，
+    - 新：追加学習（5,000エピソード）を，h∈{2..10} の各 h ごとに別runとして実行し，
            学習曲線と評価指標に基づいてパラメータを選択する。
      - この段階では「探索・デバッグ専用run」を挟んでもよい（任意）。
 
   3. 追加学習（5,000 エピソード）
-     - 18通りそれぞれの h を固定して，単峰モード／多峰モードで追加学習を行う。
+    - 9通りそれぞれの h を固定して，単峰モード／多峰モードで追加学習を行う。
      - Goal Net η_ϑ もこの段階で学習する。
 
 - 終端状態集合はクラスタリングされ，
@@ -233,6 +277,7 @@ Note:
 
 - 各モードで学習したモデルをそのまま使用する。
 - opponent set は test set のみを使用する。
+  （現行の Predator–Prey では test set は 2 体）
 - 相手方策モデル π_φ^{opp} は学習済みのものを固定する。
 - GoalInference は以下のいずれかを使用する：
     - rollout-based GoalInference
@@ -255,8 +300,44 @@ Note:
 - 描画：
     - ベースライン（action）
     - ウォームアップ共通（c=0）
-    - 追加学習：単峰18本，多峰18本（必要なら上位のみ可視化）
+    - 追加学習：単峰9本，多峰9本（必要なら上位のみ可視化）
   を比較可能な形式で保存する。
+
+
+================================
+■ ロールアウト可視化（分析フェーズ・最終版）
+================================
+
+ロールアウトによって生成される状態空間上の挙動を視覚的に確認する。
+
+対象とする方策は ウォームアップ後方策・uni 方策・multi 方策の3種類とする。
+
+各方策について 1エピソード（200ステップ） を実行し、
+
+各ステップ t において、学習時と同一の深さ d を用いたゴール推論ロールアウトを K 本生成する。
+
+可視化では、実軌跡およびロールアウトの比較対象を揃えるため、
+
+実軌跡はステップ t から d ステップ先までを描画対象とする。
+
+各ステップごとに 1 枚の画像を生成し、以下を 2 次元平面（ゲーム空間）上に描画する：
+
+- 全エージェントの実軌跡（t から t+d まで）
+
+- ステップ t から生成された K 本のロールアウトのうち、代表 8 経路について、全エージェントの未来軌跡
+  線として描画し、透明度（α）を下げて重ねる
+
+- クラスタリング結果が存在する場合、**各クラスタの平均値（エージェント座標）**を点として描画
+
+以上により、
+
+- ロールアウトによるシミュレーションが機能しているか
+
+- 未来経路の分布と、クラスタ平均値（サブゴール）がどこに現れるか
+
+を確認する。
+
+各方策につき 200 枚の画像が得られる。
 
 
 ================================
@@ -269,10 +350,12 @@ Input:
     Episode length T
     Rollout depth d, number of rollouts K
     Maximum number of goal clusters K_goal_max = 5
-    Warmup episodes E_warmup = 45000
-    HDBSCAN parameter set H (|H| = 18):
-        mpts ∈ {3,4,5,6,7,9}
-        min_cluster_size ∈ {mpts, 2*mpts, 3*mpts}
+    Warmup episodes E_warmup ∈ {45000, 40000, 35000}
+      - まずは 45,000 + 5,000 を実施し、完了次第 40,000 + 5,000 と 35,000 + 5,000 も実施する
+      - Warmup は独立したフェーズとして実行・解析可能なログを保存する
+    HDBSCAN policy parameter set H:
+        h ∈ {2,3,4,5,6,7,8,9,10}
+        min_cluster_size = min_samples = h
 
 ------------------------------------------------
 Pretraining Phase
@@ -301,12 +384,15 @@ Interaction Phase
 15:        else
                 // Rollout-based Goal Inference
 16:            Generate terminal states S_T by rolling out Γ_ζ (with π_φ^{opp})
-17:            Cluster S_T using HDBSCAN with fixed h=(mpts, min_cluster_size)
+17:            Cluster S_T using HDBSCAN with fixed h
+                where min_cluster_size = min_samples = h
                 (keep up to K_goal_max clusters)
 18:            Obtain {(μ_j, w_j)}_{j=1..M}
                 - μ_j: cluster mean state
-                - w_j: cluster weight (confidence) combining stability and sample size
-                       w_c ∝ s_c · log(1 + n_c), normalized so Σ_j w_j = 1
+                - w_j: cluster weight (confidence)
+                       本研究では最終的に以下を正式採用する：
+                         w_c = stability(c)
+                       （p(j)=w_j/Σ_k w_k として正規化）
 
 19:            if mode == unimodal then
 20:                Select j* = argmax_j w_j

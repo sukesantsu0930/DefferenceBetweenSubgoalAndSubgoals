@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-Launcher: run the 18-way HDBSCAN sweep for additional training (45k warmup + 5k rollout stage).
+Launcher: run the HDBSCAN sweep for additional training (5k episodes).
 
 This script runs Predator_Prey/train_phase1_mp.py multiple times with:
   - --base_model_ckpt <fixed base checkpoint>
   - --warmup_episodes 0  (use GoalInference from the beginning of the 5k run)
+  - --opponent_set_dir <fixed opponents dir>
   - HDBSCAN params:
-      mpts (=min_samples) ∈ {3,4,5,6,7,9}
-      min_cluster_size    ∈ {mpts, 2*mpts, 3*mpts}
+      h (=min_cluster_size=min_samples) ∈ {2,3,4,5,6,7,8,9,10}
 
 Logs:
   - Each run writes its own stdout/stderr to base_dir/run.log
@@ -25,12 +25,12 @@ from typing import List, Tuple
 
 def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="Run 18-way HDBSCAN sweep for additional training."
+        description="Run HDBSCAN sweep for additional training."
     )
     p.add_argument(
         "--mode",
         required=True,
-        choices=["uni", "multi"],
+        choices=["uni", "multi", "reverse_uni", "reverse_multi"],
         help="Training mode for additional runs.",
     )
     p.add_argument(
@@ -42,7 +42,27 @@ def parse_args() -> argparse.Namespace:
             "  - a directory containing ep*/models.pt (we auto-pick the latest)\n"
         ),
     )
+    p.add_argument(
+        "--base_episode",
+        type=int,
+        default=None,
+        help=(
+            "Optional: select a specific base checkpoint episode when --base_model_ckpt is a directory. "
+            "Example: --base_episode 45000 (for 45k warmup), 40000, 35000."
+        ),
+    )
     p.add_argument("--device", default="cuda")
+    p.add_argument(
+        "--opponent_set_dir",
+        type=str,
+        default=str(
+            Path(__file__).resolve().parent
+            / "checkpoints"
+            / "pretraining"
+            / "fixed_opponents"
+        ),
+        help="Directory containing fixed opponent set (training/validation/test subdirs).",
+    )
     p.add_argument("--num_workers", type=int, default=4)
     p.add_argument("--episodes_per_worker", type=int, default=4)
     p.add_argument("--max_steps_per_episode", type=int, default=200)
@@ -68,8 +88,16 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--python",
         type=str,
-        default="python",
+        default="python3",
         help="Python executable to use.",
+    )
+    p.add_argument(
+        "--save_goal_clusters",
+        action="store_true",
+        help=(
+            "If set, pass --save_goal_clusters to train_phase1_mp.py so uni/multi runs "
+            "save per-step cluster summaries (size/stability/mean and condensed tree if available)."
+        ),
     )
     p.add_argument(
         "--dry_run",
@@ -80,12 +108,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def sweep_grid() -> List[Tuple[int, int]]:
-    mpts_list = [3, 4, 5, 6, 7, 9]
-    grid: List[Tuple[int, int]] = []
-    for mpts in mpts_list:
-        for k in [1, 2, 3]:
-            grid.append((mpts, k * mpts))
-    return grid
+    # Policy: min_samples = min_cluster_size = h
+    hs = list(range(2, 11))  # 2..10
+    return [(h, h) for h in hs]
 
 
 def _resolve_base_ckpt(p: Path) -> Path:
@@ -125,11 +150,35 @@ def _resolve_base_ckpt(p: Path) -> Path:
     return candidates[-1]
 
 
+def _resolve_base_ckpt_with_episode(p: Path, episode: int) -> Path:
+    """
+    If p is a directory, try p/ep{episode}/models.pt first; otherwise fall back to _resolve_base_ckpt.
+    If p is a file, just return it.
+    """
+    p = p.expanduser().resolve()
+    if p.is_file():
+        return p
+    if not p.exists() or not p.is_dir():
+        raise FileNotFoundError(f"base_model_ckpt not found: {p}")
+    cand = p / f"ep{int(episode)}" / "models.pt"
+    if cand.is_file():
+        return cand
+    # fallback: nearest/available via default resolver
+    return _resolve_base_ckpt(p)
+
+
 def main() -> None:
     args = parse_args()
     here = Path(__file__).resolve().parent
     train_py = here / "train_phase1_mp.py"
-    base_ckpt = _resolve_base_ckpt(Path(args.base_model_ckpt))
+    if args.base_episode is not None:
+        base_ckpt = _resolve_base_ckpt_with_episode(
+            Path(args.base_model_ckpt), int(args.base_episode)
+        )
+        base_tag = f"from_ep{int(args.base_episode)}"
+    else:
+        base_ckpt = _resolve_base_ckpt(Path(args.base_model_ckpt))
+        base_tag = "from_latest"
 
     denom = int(args.num_workers) * int(args.episodes_per_worker)
     if denom <= 0:
@@ -138,7 +187,12 @@ def main() -> None:
     num_iterations = (int(args.total_episodes) + denom - 1) // denom
 
     if args.output_root is None:
-        output_root = here / "checkpoints" / "main_training" / f"{args.mode}_sweep18"
+        output_root = (
+            here
+            / "checkpoints"
+            / "main_training"
+            / f"{args.mode}_sweep_h2_10_{base_tag}"
+        )
     else:
         output_root = Path(args.output_root).resolve()
     output_root.mkdir(parents=True, exist_ok=True)
@@ -151,7 +205,7 @@ def main() -> None:
     print(f"[launcher] output_root={output_root}")
 
     for run_idx, (mpts, mcs) in enumerate(grid, start=1):
-        tag = f"h_mpts{mpts}_mcs{mcs}"
+        tag = f"h{mpts}"
         run_dir = output_root / tag
         ckpt_dir = run_dir / "latest"
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -163,6 +217,8 @@ def main() -> None:
             args.mode,
             "--device",
             args.device,
+            "--opponent_set_dir",
+            str(args.opponent_set_dir),
             "--num_workers",
             str(args.num_workers),
             "--episodes_per_worker",
@@ -183,15 +239,15 @@ def main() -> None:
             str(base_ckpt),
             "--warmup_episodes",
             "0",
-            "--hdbscan_min_samples",
+            "--hdbscan_h",
             str(mpts),
-            "--hdbscan_min_cluster_size",
-            str(mcs),
             "--ckpt_dir",
             str(ckpt_dir),
             "--log_every_episodes",
             str(denom),
         ]
+        if args.save_goal_clusters:
+            cmd.append("--save_goal_clusters")
 
         # Note: train_phase1_mp.py currently uses fixed rollout_depth/num_rollouts unless edited.
         # We still pass these via args only if train_phase1_mp.py supports them in the future.

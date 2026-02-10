@@ -16,6 +16,7 @@ from tsom.models.policy import (
     OpponentPolicyModel,
     PreyPolicy,
     PreyPolicyConditional,
+    PreyPolicyUnconditional,
     select_action_and_log_prob,
 )
 
@@ -45,7 +46,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--mode_override",
         type=str,
-        choices=["base", "cond", "uni", "multi"],
+        choices=["base", "cond", "uni", "multi", "reverse_uni", "reverse_multi", "uncond"],
         default=None,
         help="Override mode inferred from the checkpoint.",
     )
@@ -54,7 +55,18 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--num_rollouts", type=int, default=32)
     p.add_argument("--K_goal_max", type=int, default=5)
     p.add_argument("--hdbscan_min_cluster_size", type=int, default=5)
-    p.add_argument("--hdbscan_min_samples", type=int, default=2)
+    p.add_argument(
+        "--hdbscan_min_samples",
+        type=int,
+        default=2,
+        help="DEPRECATED: ignored (min_samples is forced to equal min_cluster_size).",
+    )
+    p.add_argument(
+        "--hdbscan_h",
+        type=int,
+        default=None,
+        help="HDBSCAN policy parameter h. Enforce min_cluster_size=min_samples=h.",
+    )
     p.add_argument("--seed", type=int, default=0)
     return p.parse_args()
 
@@ -63,7 +75,7 @@ def _infer_mode(ckpt: dict, override: Optional[str]) -> str:
     if override is not None:
         return override
     m = ckpt.get("mode", None)
-    if isinstance(m, str) and m in {"cond", "uni", "multi"}:
+    if isinstance(m, str) and m in {"cond", "uni", "multi", "reverse_uni", "reverse_multi", "uncond"}:
         return m
     # train_base_model_shared.py checkpoints do not have "mode" by default.
     return "base"
@@ -101,6 +113,8 @@ def _choose_c_rollout(
         return np.zeros((prey_policy_uni_multi.goal_dim,), dtype=np.float32)
     if mode == "uni":
         return goal_mixture[0][0].astype(np.float32)
+    if mode == "reverse_uni":
+        return goal_mixture[-1][0].astype(np.float32)
     # multi: sample cluster index using w_j (already normalized; re-normalize defensively)
     weights = np.array([w for _mu, w in goal_mixture], dtype=np.float32)
     w_sum = float(weights.sum())
@@ -108,7 +122,19 @@ def _choose_c_rollout(
         p = weights / w_sum
     else:
         p = np.ones_like(weights) / len(weights)
-    j = int(rng.choice(len(goal_mixture), p=p))
+    if mode == "multi":
+        j = int(rng.choice(len(goal_mixture), p=p))
+        return goal_mixture[j][0].astype(np.float32)
+    # reverse_multi: sample from q ∝ (1 - p)
+    if len(goal_mixture) <= 1:
+        return goal_mixture[0][0].astype(np.float32)
+    q_raw = 1.0 - p
+    q_sum = float(q_raw.sum())
+    if q_sum > 0:
+        q = q_raw / q_sum
+    else:
+        q = np.ones_like(q_raw) / len(q_raw)
+    j = int(rng.choice(len(goal_mixture), p=q))
     return goal_mixture[j][0].astype(np.float32)
 
 
@@ -174,6 +200,16 @@ def main() -> None:
         prey_policy_cond.load_state_dict(ckpt["prey_policy"])
         prey_policy_cond.eval()
         prey_policy_uni_multi = None
+        prey_policy_uncond = None
+    elif mode == "uncond":
+        prey_policy_uncond = PreyPolicyUnconditional(
+            state_dim=state_dim,
+            action_dim=prey_action_dim,
+        ).to(device)
+        prey_policy_uncond.load_state_dict(ckpt["prey_policy"])
+        prey_policy_uncond.eval()
+        prey_policy_uni_multi = None
+        prey_policy_cond = None
     else:
         prey_policy_uni_multi = PreyPolicy(
             state_dim=state_dim,
@@ -183,6 +219,7 @@ def main() -> None:
         prey_policy_uni_multi.load_state_dict(ckpt["prey_policy"])
         prey_policy_uni_multi.eval()
         prey_policy_cond = None
+        prey_policy_uncond = None
 
     opp_model = OpponentPolicyModel(
         state_dim=state_dim, action_dim=opp_action_dim, n_predators=n_predators
@@ -191,7 +228,7 @@ def main() -> None:
     opp_model.eval()
 
     dynamics = None
-    if mode in {"uni", "multi"}:
+    if mode in {"uni", "multi", "reverse_uni", "reverse_multi"}:
         if "dynamics" not in ckpt:
             raise ValueError(
                 "uni/multi evaluation requires dynamics in the checkpoint."
@@ -210,16 +247,26 @@ def main() -> None:
         opp.eval()
 
     gi_cfg = None
-    if mode in {"uni", "multi"}:
+    if mode in {"uni", "multi", "reverse_uni", "reverse_multi"}:
+        if args.hdbscan_h is not None:
+            h = int(args.hdbscan_h)
+        else:
+            h = int(args.hdbscan_min_cluster_size)
+            if int(args.hdbscan_min_samples) != h:
+                print(
+                    f"[Eval-TSOM] WARNING: --hdbscan_min_samples is deprecated and ignored. "
+                    f"Forcing min_samples=min_cluster_size={h}.",
+                    flush=True,
+                )
         gi_cfg = GoalInferenceConfig(
             rollout_depth=args.rollout_depth,
             num_rollouts=args.num_rollouts,
             n_self_actions=prey_action_dim,
             n_opp_actions=opp_action_dim,
-            multimodal=(mode == "multi"),
+            multimodal=(mode in {"multi", "reverse_uni", "reverse_multi"}),
             K_goal_max=args.K_goal_max,
-            min_cluster_size=args.hdbscan_min_cluster_size,
-            min_samples=args.hdbscan_min_samples,
+            min_cluster_size=h,
+            min_samples=h,
         )
 
     prey_returns: List[float] = []
@@ -262,6 +309,12 @@ def main() -> None:
                     dist_hat = opp_model(s_tensor)
                     a_opp_hat, _ = select_action_and_log_prob(dist_hat)
                     dist = prey_policy_cond(s_tensor, a_opp_hat)
+                    a_self, _ = select_action_and_log_prob(dist)
+                a_self_int = int(a_self.item())
+            elif mode == "uncond":
+                assert prey_policy_uncond is not None
+                with torch.no_grad():
+                    dist = prey_policy_uncond(s_tensor)
                     a_self, _ = select_action_and_log_prob(dist)
                 a_self_int = int(a_self.item())
             else:  # uni / multi

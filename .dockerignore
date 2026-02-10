@@ -1,0 +1,14 @@
+# Speed up docker build context (the repo contains large artifacts)
+Predator_Prey/checkpoints/
+Predator_Prey/rollout_viz_outputs/
+**/__pycache__/
+**/*.pyc
+.venv/
+.git/
+.idea/
+.vscode/
+*.png
+*.mp4
+*.csv
+*.gz
+

@@ -105,15 +105,16 @@ def evaluate_opponent(
             with torch.no_grad():
                 opp_dist = opponent_policy(state_tensor)
                 a_opp, _ = select_action_and_log_prob(opp_dist)
-                a_opp = a_opp.item()
+                # Support multi-predator: action tensor can be [1] or [1, P]
+                a_opp_vec = [int(x) for x in a_opp.view(-1).tolist()]
 
             # 環境をステップ（新インターフェースは a_opp を明示的に返す）
-            step_out = env.step(a_prey, [a_opp])  # broadcast via list for compatibility
+            step_out = env.step(a_prey, a_opp_vec)
             if isinstance(step_out, tuple) and len(step_out) == 5:
                 next_state, r_prey, a_opp_taken, done, info = step_out
             elif isinstance(step_out, tuple) and len(step_out) == 4:
                 next_state, r_prey, done, info = step_out
-                a_opp_taken = [a_opp]
+                a_opp_taken = a_opp_vec
             else:
                 raise ValueError(f"Unexpected env.step output length: {len(step_out)}")
             # Opponent rewardはinfo辞書から取得

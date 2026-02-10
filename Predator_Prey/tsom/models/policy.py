@@ -74,6 +74,26 @@ class PreyPolicy(nn.Module):
         return CategoricalDist(logits=logits)
 
 
+class PreyPolicyUnconditional(nn.Module):
+    """
+    Unconditional prey policy π(a^self | s).
+
+    This is used to train/evaluate π(a|s) separately from π(a|s,c=0),
+    to validate whether the warmup policy with c=0 behaves as a true
+    "no-information baseline".
+    """
+
+    def __init__(self, state_dim: int, action_dim: int, hidden_dims=(64, 32)):
+        super().__init__()
+        self.state_dim = state_dim
+        self.action_dim = action_dim
+        self.net = mlp(state_dim, action_dim, hidden_dims=hidden_dims)
+
+    def forward(self, s: torch.Tensor) -> CategoricalDist:
+        logits = self.net(s)
+        return CategoricalDist(logits=logits)
+
+
 class PreyPolicyConditional(nn.Module):
     """
     Prey policy π_θ_cond(a^self | s, a^opp) - opponent action conditioned policy.

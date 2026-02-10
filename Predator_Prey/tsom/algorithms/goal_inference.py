@@ -25,7 +25,7 @@ class GoalInferenceConfig:
     )
     # HDBSCAN clustering hyperparameters
     min_cluster_size: int = 2  # Minimum cluster size for HDBSCAN
-    min_samples: int = 2  # Minimum samples for HDBSCAN
+    min_samples: int = 2  # DEPRECATED: forced to min_cluster_size (kept for backward compatibility)
     K_goal_max: int = (
         5  # Maximum number of goal clusters (architecture.txt Algorithm 1)
     )
@@ -36,23 +36,53 @@ def _one_hot(indices: torch.Tensor, num_classes: int) -> torch.Tensor:
 
 
 class GoalInferenceResult(NamedTuple):
+    # Mixture used by the policy (after sorting/truncation and unimodal/multimodal selection).
     goal_mixture: List[Tuple[np.ndarray, float]]
+    # All terminal states used for clustering, shape [K, state_dim]
     S_T: np.ndarray
     # Cluster sizes aligned to goal_mixture order (ranked by weight desc, truncated to K_goal_max,
     # and possibly truncated to 1 if unimodal).
     cluster_sizes: List[int]
+    # --- Full clustering details for analysis / logging (no per-point dumps required) ---
+    # Cluster ids (only non-noise clusters), sorted by raw weight (stability) desc.
+    cluster_ids: List[int]
+    # Cluster sizes aligned to cluster_ids (counts excluding noise).
+    cluster_counts: List[int]
+    # HDBSCAN cluster persistence (stability) aligned to cluster_ids.
+    cluster_stabilities: List[float]
+    # Raw weights used for ranking (currently equals stability), aligned to cluster_ids.
+    cluster_weights_raw: List[float]
+    # Cluster mean vectors μ, aligned to cluster_ids, shape [C, state_dim]
+    cluster_mus: np.ndarray
+    # Mask aligned to cluster_ids indicating whether this cluster is selected in goal_mixture
+    # after truncation/unimodal selection.
+    selected_mask: List[bool]
+    # Optional: HDBSCAN condensed tree edges for nested/hierarchical structure analysis.
+    # Each row is (parent, child, lambda_val, child_size).
+    condensed_tree: List[Tuple[int, int, float, int]]
 
 
 def _cluster_terminal_states(
     S_T_arr: np.ndarray,
     cfg: GoalInferenceConfig,
-) -> Tuple[List[Tuple[np.ndarray, float]], List[int]]:
+) -> Tuple[
+    List[Tuple[np.ndarray, float]],
+    List[int],
+    List[int],
+    List[int],
+    List[float],
+    List[float],
+    np.ndarray,
+    List[bool],
+    List[Tuple[int, int, float, int]],
+]:
     """
     Cluster terminal states with HDBSCAN and return:
       - goal_mixture: (mu_j, w_j) sorted by weight desc and normalized
       - cluster_sizes: size(count) per selected cluster, aligned with goal_mixture order
 
-    Note: If no cluster is found, returns a single zero-mode with size 0.
+    Note: If no cluster is found, returns a single zero-mode with size 0 and
+    empty clustering details (labels=-1).
     """
     if hdbscan is None:
         raise ImportError("hdbscan is required for rollout_based_goal_inference.")
@@ -62,17 +92,39 @@ def _cluster_terminal_states(
 
     if K < cfg.min_cluster_size:
         zero_mode = (np.zeros(state_dim, dtype=np.float32), 1.0)
-        return [zero_mode], [0]
+        return (
+            [zero_mode],
+            [0],
+            [],
+            [],
+            [],
+            [],
+            np.zeros((0, state_dim), dtype=np.float32),
+            [],
+            [],
+        )
 
+    # Policy: "density resolution" == "min cluster size"
+    # Enforce min_samples = min_cluster_size (ignore cfg.min_samples).
     clusterer = hdbscan.HDBSCAN(
-        min_cluster_size=cfg.min_cluster_size,
-        min_samples=cfg.min_samples,
+        min_cluster_size=int(cfg.min_cluster_size),
+        min_samples=int(cfg.min_cluster_size),
     )
     labels = clusterer.fit_predict(S_T_arr)
     valid_mask = labels >= 0
     if not np.any(valid_mask):
         zero_mode = (np.zeros(state_dim, dtype=np.float32), 1.0)
-        return [zero_mode], [0]
+        return (
+            [zero_mode],
+            [0],
+            [],
+            [],
+            [],
+            [],
+            np.zeros((0, state_dim), dtype=np.float32),
+            [],
+            [],
+        )
 
     unique, counts = np.unique(labels[valid_mask], return_counts=True)
 
@@ -89,27 +141,64 @@ def _cluster_terminal_states(
     for cid, count in zip(unique, counts):
         cid_int = int(cid)
         stability = persistence_by_id.get(cid_int, 1.0)
-        # Weight definition (architecture.txt):
-        #   w_c ∝ s_c · log(1 + n_c)
-        # where:
-        #   s_c = HDBSCAN stability (cluster_persistence_)
-        #   n_c = cluster size (count)
-        w_raw = float(stability) * float(np.log1p(float(count)))
+        # Final adopted definition:
+        #   w_c = stability(c)
+        w_raw = float(stability)
         cluster_info.append((cid_int, int(count), float(stability), float(w_raw)))
 
     cluster_info.sort(key=lambda x: x[3], reverse=True)
 
+    # Full cluster details (before truncation/unimodal selection)
+    full_cluster_ids: List[int] = []
+    full_counts: List[int] = []
+    full_stabilities: List[float] = []
+    full_w_raw: List[float] = []
+    full_mus: List[np.ndarray] = []
+    for cluster_id, count, stability, w_raw in cluster_info:
+        pts = S_T_arr[labels == cluster_id]
+        mu = pts.mean(axis=0).astype(np.float32)
+        full_cluster_ids.append(int(cluster_id))
+        full_counts.append(int(count))
+        full_stabilities.append(float(stability))
+        full_w_raw.append(float(w_raw))
+        full_mus.append(mu)
+
+    # Selection policy (truncation + uni/multi)
+    selected_info = list(cluster_info)
     if len(cluster_info) > cfg.K_goal_max:
-        cluster_info = cluster_info[: cfg.K_goal_max]
+        selected_info = selected_info[: cfg.K_goal_max]
 
     if not cfg.multimodal:
-        cluster_info = cluster_info[:1]
+        selected_info = selected_info[:1]
 
     goal_mixture: List[Tuple[np.ndarray, float]] = []
     cluster_sizes: List[int] = []
     total_weight = 0.0
 
-    for cluster_id, count, _stability, w_raw in cluster_info:
+    selected_ids = set(int(x[0]) for x in selected_info)
+    selected_mask = [cid in selected_ids for cid in full_cluster_ids]
+
+    # Condensed tree edges for nested cluster analysis (if available)
+    condensed_tree_rows: List[Tuple[int, int, float, int]] = []
+    condensed = getattr(clusterer, "condensed_tree_", None)
+    raw_tree = getattr(condensed, "_raw_tree", None)
+    if raw_tree is not None:
+        # raw_tree is a structured numpy array with fields: parent, child, lambda_val, child_size
+        try:
+            for row in raw_tree:
+                condensed_tree_rows.append(
+                    (
+                        int(row["parent"]),
+                        int(row["child"]),
+                        float(row["lambda_val"]),
+                        int(row["child_size"]),
+                    )
+                )
+        except Exception:
+            # Be defensive: if hdbscan internals differ, keep empty list.
+            condensed_tree_rows = []
+
+    for cluster_id, count, _stability, w_raw in selected_info:
         pts = S_T_arr[labels == cluster_id]
         mu_j = pts.mean(axis=0)
         goal_mixture.append((mu_j.astype(np.float32), float(w_raw)))
@@ -123,7 +212,17 @@ def _cluster_terminal_states(
             (mu, 1.0 / max(1, len(goal_mixture))) for (mu, _w) in goal_mixture
         ]
 
-    return goal_mixture, cluster_sizes
+    return (
+        goal_mixture,
+        cluster_sizes,
+        full_cluster_ids,
+        full_counts,
+        full_stabilities,
+        full_w_raw,
+        np.asarray(full_mus, dtype=np.float32),
+        selected_mask,
+        condensed_tree_rows,
+    )
 
 
 def rollout_based_goal_inference(
@@ -222,7 +321,17 @@ def rollout_based_goal_inference(
             s = dyn_out.s_next_pred  # [K, state_dim]
 
     S_T_arr = s.detach().cpu().numpy()  # [K, state_dim]
-    goal_mixture, _cluster_sizes = _cluster_terminal_states(S_T_arr, cfg)
+    (
+        goal_mixture,
+        _cluster_sizes,
+        _cluster_ids,
+        _cluster_counts,
+        _cluster_stabilities,
+        _cluster_weights_raw,
+        _cluster_mus,
+        _selected_mask,
+        _condensed_tree,
+    ) = _cluster_terminal_states(S_T_arr, cfg)
     return goal_mixture, S_T_arr
 
 
@@ -295,7 +404,26 @@ def rollout_based_goal_inference_with_stats(
             s = dyn_out.s_next_pred
 
     S_T_arr = s.detach().cpu().numpy()
-    goal_mixture, cluster_sizes = _cluster_terminal_states(S_T_arr, cfg)
+    (
+        goal_mixture,
+        cluster_sizes,
+        cluster_ids,
+        cluster_counts,
+        cluster_stabilities,
+        cluster_weights_raw,
+        cluster_mus,
+        selected_mask,
+        condensed_tree,
+    ) = _cluster_terminal_states(S_T_arr, cfg)
     return GoalInferenceResult(
-        goal_mixture=goal_mixture, S_T=S_T_arr, cluster_sizes=cluster_sizes
+        goal_mixture=goal_mixture,
+        S_T=S_T_arr,
+        cluster_sizes=cluster_sizes,
+        cluster_ids=cluster_ids,
+        cluster_counts=cluster_counts,
+        cluster_stabilities=cluster_stabilities,
+        cluster_weights_raw=cluster_weights_raw,
+        cluster_mus=cluster_mus,
+        selected_mask=selected_mask,
+        condensed_tree=condensed_tree,
     )

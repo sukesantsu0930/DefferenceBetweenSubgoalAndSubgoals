@@ -10,7 +10,7 @@ from typing import Dict, List, Optional
 import torch
 
 _DEFAULT_OPPONENT_SET_DIR = (
-    Path(__file__).resolve().parents[1] / "checkpoints" / "fixed_opponents"
+    Path(__file__).resolve().parents[1] / "checkpoints" / "pretraining" / "fixed_opponents"
 )
 
 
@@ -43,13 +43,13 @@ def load_opponent_set(
 
     if set_type == "training":
         target_dir = base_dir / "training"
-        expected_count = 200
+        expected_count = 8
     elif set_type == "validation":
         target_dir = base_dir / "validation"
-        expected_count = 30
+        expected_count = 0
     elif set_type == "test":
         target_dir = base_dir / "test"
-        expected_count = 30
+        expected_count = 2
     else:
         raise ValueError(
             f"Invalid set_type: {set_type}. Must be 'training', 'validation', or 'test'."

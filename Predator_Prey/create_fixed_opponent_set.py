@@ -1,18 +1,13 @@
 """
-固定Opponent Set作成スクリプト（Appendix E準拠、Reward Randomization (RPG)対応、マルチプロセス対応）
+固定Opponent Set作成スクリプト（Reward Randomization (RPG)対応、マルチプロセス対応）
 
-Training set: 200個のopponent policies (10 seeds × 20 checkpoints/seed)
-Validation set: 30個のopponent policies (10 seeds × 3 checkpoints/seed) - MBOM Appendix E準拠
-Test set: 30個のopponent policies (10 seeds × 3 checkpoints/seed)
-
-Reward Randomization (RPG) を適用:
-- 各seedで異なるリワード重みをサンプリング（w ~ Uniform[0.5, 1.5]）
-- Reward Randomization論文に基づき、リワード関数を特徴ベクトルに分解し重みを適用: R = φ^T w
-- 多様なopponent戦略を発見するため、Reward Randomization論文の方法を使用
-- MBOM論文Appendix Eに準拠
-
-10回の独立したPPO実行（seed=0-9）を行い、各実行から26個のチェックポイントを保存します。
-マルチプロセスで並列実行により高速化します。
+変更後の方針（2026-01）:
+- fixed_opponents を作る際、Prey はランダムではなく、単純な PPO エージェント π(a|s) を同時学習して用いる。
+- 10回の独立したPPO実行（seed=0-9）は維持しつつ、ディスクへは各seedの「終端」1つだけを保存する。
+- 出力は 10体のみ:
+  - training: 8体（seed 0..7）
+  - test: 2体（seed 8..9）
+  - validation: 空（ディレクトリだけ作成）
 """
 
 import argparse
@@ -31,7 +26,11 @@ import torch
 sys.path.insert(0, str(Path(__file__).parent))
 from tsom.algorithms.ppo import PPOConfig, PPOTrainer, PPOValueNet
 from tsom.envs.predator_prey_env import OpenAIMPEPredatorPreyEnv
-from tsom.models.policy import OpponentPolicy, select_action_and_log_prob
+from tsom.models.policy import (
+    OpponentPolicy,
+    PreyPolicyUnconditional,
+    select_action_and_log_prob,
+)
 
 
 def worker_process(
@@ -68,8 +67,10 @@ def worker_process(
         state_dim=state_dim, action_dim=opp_action_dim, n_predators=n_predators
     ).to(device)
 
-    # 固定prey policy（ランダム）
-    rng = np.random.RandomState(seed=seed * 1000 + worker_id)
+    # Prey policy π(a|s)（親からパラメータを受け取る）
+    prey_policy = PreyPolicyUnconditional(
+        state_dim=state_dim, action_dim=env.n_action_prey
+    ).to(device)
 
     while True:
         msg = param_queue.get()
@@ -82,6 +83,7 @@ def worker_process(
 
         # 親からパラメータを受け取る
         opp_policy.load_state_dict(msg["opponent_policy"])
+        prey_policy.load_state_dict(msg["prey_policy"])
 
         worker_episodes = []
 
@@ -94,28 +96,34 @@ def worker_process(
             ep_logps = []
             ep_rewards = []
             ep_dones = []
+            ep_prey_actions = []
+            ep_prey_logps = []
+            ep_prey_rewards = []
 
             steps = 0
             ep_ret = 0.0
+            ep_ret_prey = 0.0
 
             while not done and steps < max_steps_per_episode:
                 s_tensor = torch.tensor(
                     s, dtype=torch.float32, device=device
                 ).unsqueeze(0)
 
+                # Prey action
+                prey_dist = prey_policy(s_tensor)
+                a_prey_tensor, logp_prey = select_action_and_log_prob(prey_dist)  # [1]
+                a_prey = int(a_prey_tensor.item())
+
                 # Opponent action
                 opp_dist = opp_policy(s_tensor)
                 a_opp, logp_opp = select_action_and_log_prob(opp_dist)  # [1,P]
                 a_opp_vec = [int(x) for x in a_opp.view(-1).tolist()]
 
-                # Prey action (fixed, random)
-                a_prey = rng.randint(0, env.n_action_prey)
-
                 step_out = env.step(a_prey, a_opp_vec)
                 if isinstance(step_out, tuple) and len(step_out) == 5:
-                    s_next, r_opp, a_opp_taken, done, info = step_out
+                    s_next, r_self, a_opp_taken, done, info = step_out
                 elif isinstance(step_out, tuple) and len(step_out) == 4:
-                    s_next, r_opp, done, info = step_out
+                    s_next, r_self, done, info = step_out
                     a_opp_taken = a_opp_vec
                 else:
                     raise ValueError(
@@ -125,17 +133,21 @@ def worker_process(
                 if isinstance(info, dict) and "r_opp" in info:
                     r_opp = float(info["r_opp"])
                 else:
-                    r_opp = -float(r_opp) if isinstance(r_opp, (int, float)) else -r_opp
+                    r_opp = -float(r_self) if isinstance(r_self, (int, float)) else -r_self
 
                 ep_states.append(s)
                 ep_actions.append(a_opp_taken)
                 ep_logps.append(float(logp_opp.item()))
                 ep_rewards.append(r_opp)
                 ep_dones.append(float(done))
+                ep_prey_actions.append(a_prey)
+                ep_prey_logps.append(float(logp_prey.item()))
+                ep_prey_rewards.append(float(r_self))
 
                 s = s_next
                 steps += 1
                 ep_ret += r_opp
+                ep_ret_prey += float(r_self)
 
             worker_episodes.append(
                 {
@@ -145,6 +157,12 @@ def worker_process(
                     "rewards": np.asarray(ep_rewards, dtype=np.float32),
                     "dones": np.asarray(ep_dones, dtype=np.float32),
                     "return": ep_ret,
+                    "prey": {
+                        "actions": np.asarray(ep_prey_actions, dtype=np.int64),
+                        "logps": np.asarray(ep_prey_logps, dtype=np.float32),
+                        "rewards": np.asarray(ep_prey_rewards, dtype=np.float32),
+                        "return": ep_ret_prey,
+                    },
                 }
             )
 
@@ -232,20 +250,40 @@ def train_opponent_policy_mp(
     state_dim = env_ref.n_state
     opp_action_dim = env_ref.n_action_predator
     n_predators = env_ref.n_predators
+    prey_action_dim = env_ref.n_action_prey
 
     opp_policy = OpponentPolicy(
         state_dim=state_dim, action_dim=opp_action_dim, n_predators=n_predators
     ).to(device)
+    prey_policy = PreyPolicyUnconditional(
+        state_dim=state_dim, action_dim=prey_action_dim
+    ).to(device)
 
     # PPO setup
     ppo_cfg = PPOConfig()
-    value_net = PPOValueNet(state_dim=state_dim).to(device)
-    value_opt = torch.optim.Adam(value_net.parameters(), lr=ppo_cfg.learning_rate)
-    ppo_trainer = PPOTrainer(cfg=ppo_cfg, value_net=value_net, optimizer=value_opt)
-    policy_opt = torch.optim.Adam(opp_policy.parameters(), lr=ppo_cfg.learning_rate)
+    opp_value_net = PPOValueNet(state_dim=state_dim).to(device)
+    opp_value_opt = torch.optim.Adam(
+        opp_value_net.parameters(), lr=ppo_cfg.learning_rate
+    )
+    opp_ppo = PPOTrainer(cfg=ppo_cfg, value_net=opp_value_net, optimizer=opp_value_opt)
+    opp_policy_opt = torch.optim.Adam(
+        opp_policy.parameters(), lr=ppo_cfg.learning_rate
+    )
+
+    prey_value_net = PPOValueNet(state_dim=state_dim).to(device)
+    prey_value_opt = torch.optim.Adam(
+        prey_value_net.parameters(), lr=ppo_cfg.learning_rate
+    )
+    prey_ppo = PPOTrainer(
+        cfg=ppo_cfg, value_net=prey_value_net, optimizer=prey_value_opt
+    )
+    prey_policy_opt = torch.optim.Adam(
+        prey_policy.parameters(), lr=ppo_cfg.learning_rate
+    )
 
     checkpoints = {}
     episode_returns = []
+    prey_episode_returns = []
 
     # マルチプロセスセットアップ
     mp.set_start_method("spawn", force=True)
@@ -380,6 +418,19 @@ def train_opponent_policy_mp(
             ep_count: 現在のエピソード数
             prev_ep_count: 前回のエピソード数
         """
+        # New regime: keep only the final checkpoint in-memory (disk saving is handled in main()).
+        if ep_count < num_episodes:
+            return
+        if "final" not in checkpoints:
+            checkpoints["final"] = {
+                "state_dict": opp_policy.state_dict().copy(),
+                "prey_state_dict": prey_policy.state_dict().copy(),
+                "episode": int(num_episodes),
+                "set_type": "final",
+                "reward_weights": reward_weights.copy(),
+            }
+        return
+
         if prev_ep_count >= num_episodes:
             return
 
@@ -489,9 +540,11 @@ def train_opponent_policy_mp(
     for it in range(1, num_iterations + 1):
         # パラメータを各ワーカーに配布
         opp_sd_cpu = {k: v.cpu() for k, v in opp_policy.state_dict().items()}
+        prey_sd_cpu = {k: v.cpu() for k, v in prey_policy.state_dict().items()}
         msg = {
             "cmd": "run",
             "opponent_policy": opp_sd_cpu,
+            "prey_policy": prey_sd_cpu,
         }
         for q in param_queues:
             q.put(msg)
@@ -502,6 +555,11 @@ def train_opponent_policy_mp(
         iter_logps = []
         iter_rewards = []
         iter_dones = []
+        iter_prey_states = []
+        iter_prey_actions = []
+        iter_prey_logps = []
+        iter_prey_rewards = []
+        iter_prey_dones = []
 
         for wid in range(num_workers):
             worker_episodes = data_queues[wid].get()
@@ -512,9 +570,15 @@ def train_opponent_policy_mp(
                 iter_rewards.extend(list(ep["rewards"]))
                 iter_dones.extend(list(ep["dones"]))
                 episode_returns.append(ep["return"])
+                iter_prey_states.extend(list(ep["states"]))
+                iter_prey_actions.extend(list(ep["prey"]["actions"]))
+                iter_prey_logps.extend(list(ep["prey"]["logps"]))
+                iter_prey_rewards.extend(list(ep["prey"]["rewards"]))
+                iter_prey_dones.extend(list(ep["dones"]))
+                prey_episode_returns.append(ep["prey"]["return"])
                 episode_count += 1
 
-        # PPO update
+        # PPO update (opponent)
         if len(iter_states) > 0:
             obs = torch.tensor(
                 np.array(iter_states), dtype=torch.float32, device=device
@@ -539,7 +603,33 @@ def train_opponent_policy_mp(
                 "rewards": rewards,
                 "dones": dones,
             }
-            ppo_trainer.update(opp_policy, policy_opt, batch)
+            opp_ppo.update(opp_policy, opp_policy_opt, batch)
+
+        # PPO update (prey π(a|s))
+        if len(iter_prey_states) > 0:
+            obs_p = torch.tensor(
+                np.array(iter_prey_states), dtype=torch.float32, device=device
+            )
+            actions_p = torch.tensor(
+                np.array(iter_prey_actions), dtype=torch.long, device=device
+            )
+            logps_old_p = torch.tensor(
+                np.array(iter_prey_logps), dtype=torch.float32, device=device
+            )
+            rewards_p = torch.tensor(
+                np.array(iter_prey_rewards), dtype=torch.float32, device=device
+            )
+            dones_p = torch.tensor(
+                np.array(iter_prey_dones), dtype=torch.float32, device=device
+            )
+            batch_p = {
+                "obs": obs_p,
+                "actions": actions_p,
+                "logp_old": logps_old_p,
+                "rewards": rewards_p,
+                "dones": dones_p,
+            }
+            prey_ppo.update(prey_policy, prey_policy_opt, batch_p)
 
         # Progress logging for first 100 episodes (every 10 iterations if episodes are small)
         if (
@@ -636,7 +726,7 @@ def train_opponent_policy_mp(
         f"Episodes: {episode_count}, "
         f"Avg return: {avg_ret_final:.3f}, "
         f"Time: {elapsed_seed/3600:.2f}h, "
-        f"Checkpoints saved: {len(checkpoints)}",
+        f"Final checkpoint prepared",
         flush=True,
     )
 
@@ -645,7 +735,7 @@ def train_opponent_policy_mp(
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Create fixed opponent set: 200 training, 30 test opponents (multi-process)."
+        description="Create fixed opponent set (10 total): 8 training + 2 test (multi-process)."
     )
     parser.add_argument(
         "--num_seeds", type=int, default=10, help="Number of independent PPO runs"
@@ -682,9 +772,9 @@ def main():
         "--output_dir",
         type=str,
         default=str(
-            Path(__file__).resolve().parent / "checkpoints" / "fixed_opponents"
+            Path(__file__).resolve().parent / "checkpoints" / "pretraining"
         ),
-        help="Output directory for opponent set",
+        help="Output root directory (will create pretraining/{fixed_opponents,simple_ppo_prey}/...)",
     )
     # マルチプロセス設定
     parser.add_argument(
@@ -699,17 +789,34 @@ def main():
 
     args = parser.parse_args()
 
-    output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    # Output layout:
+    #   <output_dir>/
+    #     fixed_opponents/{training,validation,test}/
+    #     simple_ppo_prey/{training,validation,test}/
+    output_root = Path(args.output_dir)
+    output_root.mkdir(parents=True, exist_ok=True)
 
-    training_dir = output_dir / "training"
-    validation_dir = output_dir / "validation"
-    test_dir = output_dir / "test"
+    opp_root = output_root / "fixed_opponents"
+    prey_root = output_root / "simple_ppo_prey"
 
-    training_dir.mkdir(exist_ok=True)
-    validation_dir.mkdir(exist_ok=True)
-    test_dir.mkdir(exist_ok=True)
+    opp_training_dir = opp_root / "training"
+    opp_validation_dir = opp_root / "validation"
+    opp_test_dir = opp_root / "test"
+    prey_training_dir = prey_root / "training"
+    prey_validation_dir = prey_root / "validation"
+    prey_test_dir = prey_root / "test"
 
+    for d in (
+        opp_training_dir,
+        opp_validation_dir,
+        opp_test_dir,
+        prey_training_dir,
+        prey_validation_dir,
+        prey_test_dir,
+    ):
+        d.mkdir(parents=True, exist_ok=True)
+
+    # New regime: we will save exactly 10 final opponents: 8 train + 2 test.
     total_training = 0
     total_validation = 0
     total_test = 0
@@ -726,43 +833,15 @@ def main():
     print(f"  - Number of workers: {args.num_workers}")
     print(f"  - Episodes per worker per iteration: {args.episodes_per_worker}")
     print(f"  - Checkpoint interval: every {args.checkpoint_interval:,} episodes")
-    print(f"  - Training checkpoints per seed: {args.training_checkpoints_per_seed}")
-    print(
-        f"  - Validation checkpoints per seed: {args.validation_checkpoints_per_seed}"
-    )
-    print(f"  - Test checkpoints per seed: {args.test_checkpoints_per_seed}")
-    print(
-        f"  - Total checkpoints per seed: {args.training_checkpoints_per_seed + args.validation_checkpoints_per_seed + args.test_checkpoints_per_seed}"
-    )
+    print("  - Note: per-seed intermediate checkpoint saving is deprecated (final only on disk).")
 
-    # Validation setとTest setの保存位置を計算
-    validation_targets = [
-        int(args.episodes_per_seed / 6),
-        int(args.episodes_per_seed * 2 / 6),
-        int(args.episodes_per_seed * 3 / 6),
-    ]
-    test_targets = [
-        int(args.episodes_per_seed * 4 / 6),
-        int(args.episodes_per_seed * 5 / 6),
-        args.episodes_per_seed,
-    ]
     print(f"\n  ✓ Checkpoint distribution:")
-    print(
-        f"    - Training set: {args.training_checkpoints_per_seed} checkpoints at regular intervals ({args.checkpoint_interval} episodes)"
-    )
-    print(
-        f"    - Validation set: {args.validation_checkpoints_per_seed} checkpoints at 1/6, 2/6, 3/6 points"
-    )
-    print(f"      Target episodes: {validation_targets}")
-    print(
-        f"    - Test set: {args.test_checkpoints_per_seed} checkpoints at 4/6, 5/6, 6/6 points"
-    )
-    print(f"      Target episodes: {test_targets}")
-    print(
-        f"      (Will be rounded to nearest checkpoint_interval multiple, avoiding overlap)\n"
-    )
+    print("    - Saving ONLY the final opponent per seed (10 total).")
+    print("    - Split: training seeds 0..7, test seeds 8..9. (validation empty)\n")
 
-    print(f"  - Output directory: {output_dir}")
+    print(f"  - Output directory: {output_root}")
+    print(f"    - fixed_opponents: {opp_root}")
+    print(f"    - simple_ppo_prey: {prey_root}")
     print(f"  - Device: {args.device}")
     print("=" * 70 + "\n")
 
@@ -806,95 +885,80 @@ def main():
             test_checkpoints_per_seed=args.test_checkpoints_per_seed,
         )
 
-        # Save checkpoints
+        # Save ONLY final checkpoint for this seed, and place it into train/test split.
+        # (We select the checkpoint with the maximum episode number.)
+        final_key, final_ckpt = max(
+            checkpoints.items(), key=lambda kv: int(kv[1].get("episode", 0))
+        )
+        state_dict = final_ckpt["state_dict"]
+        episode = int(final_ckpt.get("episode", args.episodes_per_seed))
+        reward_weights = final_ckpt.get("reward_weights", {})
+
+        if seed < 8:
+            set_type = "training"
+            out_dir = opp_training_dir
+            out_idx = total_training
+            total_training += 1
+        else:
+            set_type = "test"
+            out_dir = opp_test_dir
+            out_idx = total_test
+            total_test += 1
+
+        # Opponent (predator) final
+        opp_filename = f"seed{seed}_final.pt"
+        opp_filepath = out_dir / opp_filename
+        torch.save(
+            {
+                "state_dict": state_dict,
+                "seed": seed,
+                "checkpoint_index": out_idx,
+                "set_type": set_type,
+                "episode": episode,
+                "reward_weights": reward_weights,
+                "source_ckpt_key": str(final_key),
+            },
+            opp_filepath,
+        )
+
+        # Prey (π(a|s)) final: save into parallel directory
+        prey_state_dict = final_ckpt.get("prey_state_dict", None)
+        if prey_state_dict is None:
+            raise RuntimeError(
+                f"[Seed {seed}] missing prey_state_dict in final checkpoint (source={final_key})"
+            )
+        prey_out_dir = prey_training_dir if seed < 8 else prey_test_dir
+        prey_filepath = prey_out_dir / opp_filename
+        torch.save(
+            {
+                "state_dict": prey_state_dict,
+                "seed": seed,
+                "checkpoint_index": out_idx,
+                "set_type": set_type,
+                "episode": episode,
+                "source_ckpt_key": str(final_key),
+                "policy_type": "PreyPolicyUnconditional",
+            },
+            prey_filepath,
+        )
+
         print(
-            f"[Seed {seed}] Saving {len(checkpoints)} checkpoints to disk...",
+            f"[Seed {seed}] Saved FINAL -> {set_type}: opp={opp_filepath} prey={prey_filepath} "
+            f"(episode={episode}, source={final_key})",
             flush=True,
         )
 
-        # Training set用のチェックポイントを収集（0-indexedで連続インデックス）
-        training_checkpoints = []
-        validation_checkpoints = []
-        test_checkpoints = []
+        # keep validation empty
+        _ = opp_validation_dir
+        _ = prey_validation_dir
 
-        for ckpt_key, ckpt_data in checkpoints.items():
-            set_type = ckpt_data["set_type"]
-            if set_type == "training":
-                # Training set: ckpt_keyは整数（1-20）
-                training_checkpoints.append((ckpt_key, ckpt_data))
-            elif set_type == "validation":
-                # Validation set: ckpt_keyは "validation_0", "validation_1", "validation_2"
-                validation_checkpoints.append((ckpt_key, ckpt_data))
-            elif set_type == "test":
-                # Test set: ckpt_keyは "test_0", "test_1", "test_2"
-                test_checkpoints.append((ckpt_key, ckpt_data))
+        # End seed loop
 
-        # Training setをソートして保存（0-indexed）
-        training_checkpoints.sort(key=lambda x: x[0])
-        for idx, (ckpt_key, ckpt_data) in enumerate(training_checkpoints):
-            state_dict = ckpt_data["state_dict"]
-            episode = ckpt_data["episode"]
-            reward_weights = ckpt_data.get("reward_weights", {})
-            filename = f"seed{seed}_ckpt{idx}.pt"
-            filepath = training_dir / filename
-            torch.save(
-                {
-                    "state_dict": state_dict,
-                    "seed": seed,
-                    "checkpoint_index": idx,
-                    "set_type": "training",
-                    "episode": episode,
-                    "reward_weights": reward_weights,
-                },
-                filepath,
-            )
-            total_training += 1
-
-        # Validation setをソートして保存（0-indexed）
-        validation_checkpoints.sort(key=lambda x: int(x[0].split("_")[1]))
-        for idx, (ckpt_key, ckpt_data) in enumerate(validation_checkpoints):
-            state_dict = ckpt_data["state_dict"]
-            episode = ckpt_data["episode"]
-            reward_weights = ckpt_data.get("reward_weights", {})
-            filename = f"seed{seed}_ckpt{idx}.pt"
-            filepath = validation_dir / filename
-            torch.save(
-                {
-                    "state_dict": state_dict,
-                    "seed": seed,
-                    "checkpoint_index": idx,
-                    "set_type": "validation",
-                    "episode": episode,
-                    "reward_weights": reward_weights,
-                },
-                filepath,
-            )
-            total_validation += 1
-
-        # Test setをソートして保存（0-indexed）
-        test_checkpoints.sort(key=lambda x: int(x[0].split("_")[1]))
-        for idx, (ckpt_key, ckpt_data) in enumerate(test_checkpoints):
-            state_dict = ckpt_data["state_dict"]
-            episode = ckpt_data["episode"]
-            reward_weights = ckpt_data.get("reward_weights", {})
-            filename = f"seed{seed}_ckpt{idx}.pt"
-            filepath = test_dir / filename
-            torch.save(
-                {
-                    "state_dict": state_dict,
-                    "seed": seed,
-                    "checkpoint_index": idx,
-                    "set_type": "test",
-                    "episode": episode,
-                    "reward_weights": reward_weights,
-                },
-                filepath,
-            )
-            total_test += 1
+        # (Old: saving many checkpoints per seed removed.)
 
         seed_elapsed = time.time() - seed_start_time
         print(
-            f"[Seed {seed}] Successfully saved {len(checkpoints)} checkpoints to disk "
+            f"[Seed {seed}] Saved 1 final checkpoint to disk "
             f"(took {seed_elapsed/60:.1f} minutes)",
             flush=True,
         )
@@ -917,26 +981,16 @@ def main():
     print(f"Fixed Opponent Set Creation Completed!")
     print(f"{'='*70}")
     print(f"Summary:")
-    print(
-        f"  - Training set: {total_training} opponents (expected: {args.num_seeds * args.training_checkpoints_per_seed})"
-    )
-    print(
-        f"  - Validation set: {total_validation} opponents (expected: {args.num_seeds * args.validation_checkpoints_per_seed})"
-    )
-    print(
-        f"  - Test set: {total_test} opponents (expected: {args.num_seeds * args.test_checkpoints_per_seed})"
-    )
-    expected_total = args.num_seeds * (
-        args.training_checkpoints_per_seed
-        + args.validation_checkpoints_per_seed
-        + args.test_checkpoints_per_seed
-    )
+    print(f"  - Training set: {total_training} opponents (expected: 8)")
+    print(f"  - Validation set: {total_validation} opponents (expected: 0)")
+    print(f"  - Test set: {total_test} opponents (expected: 2)")
+    expected_total = 10
     print(
         f"  - Total checkpoints: {total_training + total_validation + total_test} (expected: {expected_total})"
     )
     print(f"  - Total time: {elapsed / 3600:.2f} hours ({elapsed:.0f} seconds)")
     print(f"  - Average time per seed: {elapsed / args.num_seeds / 3600:.2f} hours")
-    print(f"  - Output directory: {output_dir}")
+    print(f"  - Output directory: {output_root}")
     print(f"{'='*70}\n")
 
 

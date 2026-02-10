@@ -1,4 +1,7 @@
 import argparse
+import csv
+import gzip
+import json
 import multiprocessing as mp
 import os
 import queue as pyqueue
@@ -26,6 +29,7 @@ from tsom.models.policy import (
     OpponentPolicyModel,
     PreyPolicy,
     PreyPolicyConditional,
+    PreyPolicyUnconditional,
     select_action_and_log_prob,
 )
 from tsom.train.pretrain import PretrainConfig, PreyPolicyZeroGoal
@@ -72,6 +76,10 @@ def rollout_worker(
     prey_policy = None
     dynamics = None
     goal_net = None
+    # Optional: per-worker clustering dumps (uni/multi only). Use per-worker files to avoid
+    # multi-process write corruption.
+    clusters_calls_writer = None
+    clusters_calls_f = None
 
     # opponent model は全モードで共通
     opp_model = OpponentPolicyModel(
@@ -90,6 +98,13 @@ def rollout_worker(
         msg: Dict[str, Any] = param_queue.get()
         cmd = msg.get("cmd", None)
         if cmd == "exit":
+            # Close any open dump files before exiting.
+            try:
+                if clusters_calls_f is not None:
+                    clusters_calls_f.close()
+            finally:
+                clusters_calls_f = None
+                clusters_calls_writer = None
             break
 
         if cmd != "run":
@@ -107,7 +122,14 @@ def rollout_worker(
                 ).to(device)
                 dynamics = None
                 goal_net = None
-            elif mode in ["uni", "multi"]:
+            elif mode == "uncond":
+                prey_policy = PreyPolicyUnconditional(
+                    state_dim=state_dim,
+                    action_dim=prey_action_dim,
+                ).to(device)
+                dynamics = None
+                goal_net = None
+            elif mode in ["uni", "multi", "reverse_uni", "reverse_multi"]:
                 prey_policy = PreyPolicy(
                     state_dim=state_dim,
                     action_dim=prey_action_dim,
@@ -126,6 +148,35 @@ def rollout_worker(
                     goal_dim=state_dim,
                     n_predators=n_predators,
                 ).to(device)
+
+            # Set up per-worker clustering dumps for goal-inference modes if requested.
+            if args.save_goal_clusters and mode in ["uni", "multi", "reverse_uni", "reverse_multi"]:
+                base_dir = os.path.dirname(os.path.abspath(args.ckpt_dir))
+                os.makedirs(base_dir, exist_ok=True)
+                clusters_calls_path = os.path.join(
+                    base_dir, f"clusters_calls_w{int(worker_id)}.csv.gz"
+                )
+                calls_header = [
+                    "it",
+                    "worker_id",
+                    "episodes_done_at_dispatch",
+                    "episode_in_batch",
+                    "step",
+                    "state_dim",
+                    "K_rollouts",
+                    "n_clusters",
+                    "clusters_json",
+                    "condensed_tree_json",
+                ]
+
+                if clusters_calls_writer is None:
+                    new_file = not os.path.exists(clusters_calls_path)
+                    clusters_calls_f = gzip.open(
+                        clusters_calls_path, "at", encoding="utf-8", newline=""
+                    )
+                    clusters_calls_writer = csv.writer(clusters_calls_f)
+                    if new_file:
+                        clusters_calls_writer.writerow(calls_header)
 
         # Load weights from parent
         prey_policy.load_state_dict(msg["prey_policy"])
@@ -158,11 +209,12 @@ def rollout_worker(
             "goal_inference_cfg", None
         )  # Goal推論設定（uni/multiモードのみ）
         episodes_done_global = msg.get("episodes_done", 0)  # グローバルなエピソード数
+        it_global = msg.get("it", None)  # training iteration index (for logging/debug)
         E_warmup = msg.get("E_warmup", 45000)  # Warmupエピソード数
 
         worker_episodes: List[Dict[str, Any]] = []
 
-        for _ in range(episodes_per_worker):
+        for episode_in_batch in range(int(episodes_per_worker)):
             s = env.reset()
             done = False
 
@@ -247,7 +299,7 @@ def rollout_worker(
                     # PPO更新時に cond policy の入力として使う â_t^opp（予測）を保持
                     a_opp_hat_vec = [int(x) for x in a_opp_pred.view(-1).tolist()]
 
-                elif mode in ["uni", "multi"]:
+                elif mode in ["uni", "multi", "reverse_uni", "reverse_multi"]:
                     # 単峰/多峰モード: Goal推論とサンプリング
                     # E_warmup期間中はc=0のみを使用（GoalInferenceをスキップ）
                     if episodes_done_global < E_warmup:
@@ -281,6 +333,65 @@ def rollout_worker(
                                 s, opp_model, dynamics, cfg_goal, device, prey_policy
                             )
                             goal_mixture = gi_res.goal_mixture
+
+                            # Save clustering summary (no per-point elements):
+                            # - cluster size/count
+                            # - stability (HDBSCAN persistence)
+                            # - cluster mean μ
+                            # - nested/hierarchical structure via condensed tree (if available)
+                            if clusters_calls_writer is not None:
+                                state_dim_local = int(gi_res.S_T.shape[1])
+                                clusters = []
+                                for rank, (
+                                    cid,
+                                    cnt,
+                                    stab,
+                                    w_raw,
+                                    sel,
+                                ) in enumerate(
+                                    zip(
+                                        gi_res.cluster_ids,
+                                        gi_res.cluster_counts,
+                                        gi_res.cluster_stabilities,
+                                        gi_res.cluster_weights_raw,
+                                        gi_res.selected_mask,
+                                    )
+                                ):
+                                    mu = (
+                                        gi_res.cluster_mus[rank].tolist()
+                                        if gi_res.cluster_mus is not None
+                                        and rank < int(gi_res.cluster_mus.shape[0])
+                                        else []
+                                    )
+                                    clusters.append(
+                                        {
+                                            "rank": int(rank),
+                                            "cluster_id": int(cid),
+                                            "count": int(cnt),
+                                            "stability": float(stab),
+                                            "weight_raw": float(w_raw),
+                                            "selected": bool(sel),
+                                            "mu": mu,
+                                        }
+                                    )
+
+                                clusters_calls_writer.writerow(
+                                    [
+                                        it_global,
+                                        int(worker_id),
+                                        int(episodes_done_global),
+                                        int(episode_in_batch),
+                                        int(steps),
+                                        int(state_dim_local),
+                                        int(gi_res.S_T.shape[0]),
+                                        int(len(clusters)),
+                                        json.dumps(clusters, separators=(",", ":")),
+                                        json.dumps(
+                                            gi_res.condensed_tree or [],
+                                            separators=(",", ":"),
+                                        ),
+                                    ]
+                                )
                             # Rank-wise cluster sizes aligned to goal_mixture order.
                             # 欠損(rankなし)は分母に入れない（=ここでは加算しない）
                             for r, sz in enumerate(gi_res.cluster_sizes):
@@ -300,9 +411,8 @@ def rollout_worker(
                                 if mode == "uni":
                                     # 単峰モード: argmax_j w_jで選択（architecture.txt Algorithm 1 line 20）
                                     # goal_mixtureは既に重みでソート済みなので、最初の要素が最大重み
-                                    mu, w = goal_mixture[0]
+                                    mu, _w = goal_mixture[0]
                                     c = mu
-                                    # Prey行動選択
                                     c_tensor = torch.tensor(
                                         c, dtype=torch.float32, device=device
                                     ).unsqueeze(0)
@@ -310,7 +420,18 @@ def rollout_worker(
                                     a_self, logp_self = select_action_and_log_prob(
                                         prey_dist
                                     )
-                                else:  # multi
+                                elif mode == "reverse_uni":
+                                    # 逆転単峰: argmin_j w_j（最小stabilityクラスタ）を選択
+                                    mu_min, _w_min = goal_mixture[-1]
+                                    c = mu_min
+                                    c_tensor = torch.tensor(
+                                        c, dtype=torch.float32, device=device
+                                    ).unsqueeze(0)
+                                    prey_dist = prey_policy(s_tensor, c_tensor)
+                                    a_self, logp_self = select_action_and_log_prob(
+                                        prey_dist
+                                    )
+                                elif mode == "multi":
                                     # 多峰モード: 各クラスタからアクションを生成し、密度に基づくsoftmaxで選択
                                     # (1) 各クラスタ j について、c_j = μ_j としてアクション a_j を生成
                                     actions_per_cluster = []
@@ -353,6 +474,48 @@ def rollout_worker(
                                     # データ保存用に選択されたクラスタのgoalを保存
                                     mu_selected, _ = goal_mixture[idx]
                                     c = mu_selected
+                                else:  # reverse_multi
+                                    # 逆転多峰: p_j ∝ w_j を作り、q_j ∝ (1 - p_j) を再正規化してサンプル
+                                    actions_per_cluster = []
+                                    logps_per_cluster = []
+                                    weights_list = []
+
+                                    for mu_j, w_j in goal_mixture:
+                                        c_j = mu_j
+                                        c_j_tensor = torch.tensor(
+                                            c_j, dtype=torch.float32, device=device
+                                        ).unsqueeze(0)
+                                        prey_dist_j = prey_policy(s_tensor, c_j_tensor)
+                                        a_j, logp_j = select_action_and_log_prob(
+                                            prey_dist_j
+                                        )
+                                        actions_per_cluster.append(a_j)
+                                        logps_per_cluster.append(logp_j)
+                                        weights_list.append(w_j)
+
+                                    weights_array = np.array(weights_list, dtype=np.float32)
+                                    w_sum = float(weights_array.sum())
+                                    if w_sum > 0:
+                                        p_j = weights_array / w_sum
+                                    else:
+                                        p_j = np.ones_like(weights_array) / len(weights_array)
+
+                                    if len(p_j) <= 1:
+                                        idx = 0
+                                    else:
+                                        q_raw = 1.0 - p_j
+                                        q_sum = float(q_raw.sum())
+                                        if q_sum > 0:
+                                            q = q_raw / q_sum
+                                        else:
+                                            # Defensive fallback (shouldn't happen unless NaN/Inf)
+                                            q = np.ones_like(q_raw) / len(q_raw)
+                                        idx = int(rng.choice(len(goal_mixture), p=q))
+
+                                    a_self = actions_per_cluster[idx]
+                                    logp_self = logps_per_cluster[idx]
+                                    mu_selected, _ = goal_mixture[idx]
+                                    c = mu_selected
                             else:
                                 # goal_mixtureが空の場合のフォールバック
                                 c = np.zeros(state_dim, dtype=np.float32)
@@ -371,6 +534,11 @@ def rollout_worker(
                             ).unsqueeze(0)
                             prey_dist = prey_policy(s_tensor, c_tensor)
                             a_self, logp_self = select_action_and_log_prob(prey_dist)
+                elif mode == "uncond":
+                    # Unconditional policy: π(a | s)
+                    prey_dist = prey_policy(s_tensor)
+                    a_self, logp_self = select_action_and_log_prob(prey_dist)
+                    c = None
                 else:
                     raise ValueError(f"Unknown mode: {mode}")
 
@@ -485,10 +653,14 @@ def rollout_worker(
                     "avg_num_clusters": avg_num_clusters,  # エピソード内の平均クラスタ数
                     # uni/multiモードのみ意味がある: rank別クラスタ要素数平均（欠損は除外）
                     "cluster_size_rank_mean": (
-                        ep_rank_size_mean if mode in ["uni", "multi"] else None
+                        ep_rank_size_mean
+                        if mode in ["uni", "multi", "reverse_uni", "reverse_multi"]
+                        else None
                     ),
                     "cluster_size_rank_count": (
-                        ep_rank_size_count if mode in ["uni", "multi"] else None
+                        ep_rank_size_count
+                        if mode in ["uni", "multi", "reverse_uni", "reverse_multi"]
+                        else None
                     ),
                 }
             )
@@ -499,14 +671,22 @@ def rollout_worker(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="本学習 (multi-process) for Predator–Prey (TSOM). "
-        "3つのモード（cond/uni/multi）でそれぞれ独立に実行する。"
+        "複数のモード（cond/uni/multi/reverse_uni/reverse_multi/uncond）でそれぞれ独立に実行する。"
     )
     parser.add_argument(
         "--mode",
         type=str,
         required=True,
-        choices=["cond", "uni", "multi"],
-        help="学習モード: 'cond' (action-conditioned), 'uni' (unimodal), 'multi' (multimodal)",
+        choices=["cond", "uni", "multi", "reverse_uni", "reverse_multi", "uncond"],
+        help=(
+            "学習モード: "
+            "'cond' (action-conditioned), "
+            "'uni' (unimodal; choose max-stability cluster), "
+            "'multi' (multimodal; sample by stability weights), "
+            "'reverse_uni' (unimodal; choose min-stability cluster), "
+            "'reverse_multi' (multimodal; sample by (1-p) where p is stability-normalized), "
+            "'uncond' (π(a|s))"
+        ),
     )
     parser.add_argument("--device", type=str, default="cuda")
     # Match MBOM pretrain_predator_prey_mp defaults and architecture.txt (50,000 episodes)
@@ -572,7 +752,16 @@ def parse_args() -> argparse.Namespace:
         "--hdbscan_min_samples",
         type=int,
         default=2,
-        help="HDBSCAN min_samples parameter",
+        help="DEPRECATED: ignored (min_samples is forced to equal min_cluster_size).",
+    )
+    parser.add_argument(
+        "--hdbscan_h",
+        type=int,
+        default=None,
+        help=(
+            "HDBSCAN policy parameter h. We enforce: min_cluster_size = min_samples = h. "
+            "If set, overrides --hdbscan_min_cluster_size/--hdbscan_min_samples."
+        ),
     )
     parser.add_argument(
         "--worker_queue_timeout_s",
@@ -588,6 +777,16 @@ def parse_args() -> argparse.Namespace:
             "Console logging frequency (episodes). "
             "If set, overrides the default schedule (episode 1000, then every 2500). "
             "Example: --log_every_episodes 10"
+        ),
+    )
+    parser.add_argument(
+        "--save_goal_clusters",
+        action="store_true",
+        help=(
+            "If set (goal-inference modes only), save clustering summaries (cluster size/stability/mean and "
+            "nested structure via HDBSCAN condensed tree if available) "
+            "to per-worker files `clusters_calls_w{worker_id}.csv.gz` under the run directory. "
+            "Warning: can be large."
         ),
     )
     return parser.parse_args()
@@ -633,6 +832,8 @@ def main() -> None:
     opp_action_dim = env_ref.n_action_predator
     n_predators = env_ref.n_predators
 
+    goal_modes = {"uni", "multi", "reverse_uni", "reverse_multi"}
+
     # Models: モードに応じて1つのprey policyのみを初期化
     # goal_dim = state_dim (target-state is now in state space, not latent space)
     if args.mode == "cond":
@@ -644,7 +845,15 @@ def main() -> None:
         )
         prey_policy_uni = None
         prey_policy_multi = None
-    elif args.mode == "uni":
+    elif args.mode == "uncond":
+        prey_policy = PreyPolicyUnconditional(
+            state_dim=state_dim,
+            action_dim=prey_action_dim,
+        )
+        prey_policy_cond = None
+        prey_policy_uni = None
+        prey_policy_multi = None
+    elif args.mode in goal_modes:
         prey_policy = PreyPolicy(
             state_dim=state_dim,
             action_dim=prey_action_dim,
@@ -652,14 +861,8 @@ def main() -> None:
         )
         prey_policy_cond = None
         prey_policy_multi = None
-    else:  # multi
-        prey_policy = PreyPolicy(
-            state_dim=state_dim,
-            action_dim=prey_action_dim,
-            goal_dim=state_dim,
-        )
-        prey_policy_cond = None
-        prey_policy_uni = None
+    else:
+        raise ValueError(f"Unknown mode: {args.mode}")
 
     # Load fixed opponents from the opponent set (load ALL available opponents)
     print(f"[Phase1-MP] Loading fixed opponents from {args.opponent_set_dir}...")
@@ -699,8 +902,8 @@ def main() -> None:
         state_dim=state_dim, action_dim=opp_action_dim, n_predators=n_predators
     )
 
-    # dynamics model と goal_net は uni/multiモードのみ初期化・学習（Goal推論に使用）
-    if args.mode in ["uni", "multi"]:
+    # dynamics model と goal_net は goal推論モードのみ初期化・学習（Goal推論に使用）
+    if args.mode in goal_modes:
         dynamics = DynamicsModel(
             state_dim=state_dim,
             self_action_dim=prey_action_dim,
@@ -718,8 +921,8 @@ def main() -> None:
         goal_net = None
     # NOTE: AutoEncoder is NOT used (state space is used directly, no latent mapping)
 
-    # Load base model checkpoint if specified (for uni/multi mode additional training)
-    if args.base_model_ckpt is not None and args.mode in ["uni", "multi"]:
+    # Load base model checkpoint if specified (for goal-inference mode additional training)
+    if args.base_model_ckpt is not None and args.mode in goal_modes:
         print(f"[Phase1-MP] Loading base model from {args.base_model_ckpt}...")
         base_ckpt = torch.load(args.base_model_ckpt, map_location=device)
         prey_policy.load_state_dict(base_ckpt["prey_policy"])
@@ -804,21 +1007,31 @@ def main() -> None:
     cluster_count_sum = 0.0
     cluster_count_count = 0
 
-    # Goal inference設定（uni/multiモードのみ使用）
-    if args.mode in ["uni", "multi"]:
+    # Enforce HDBSCAN policy: min_samples = min_cluster_size = h
+    if args.hdbscan_h is not None:
+        h = int(args.hdbscan_h)
+    else:
+        h = int(getattr(args, "hdbscan_min_cluster_size", 2))
+        if int(getattr(args, "hdbscan_min_samples", h)) != h:
+            print(
+                f"[Phase1-MP] WARNING: --hdbscan_min_samples is deprecated and ignored. "
+                f"Forcing min_samples=min_cluster_size={h}.",
+                flush=True,
+            )
+    args.hdbscan_min_cluster_size = h
+    args.hdbscan_min_samples = h
+
+    # Goal inference設定（goal推論モードのみ使用）
+    if args.mode in goal_modes:
         goal_inference_cfg = {
             "rollout_depth": 5,  # Default rollout depth
             "num_rollouts": 32,  # Default number of rollouts
             "K_goal_max": 5,  # Maximum number of goal clusters (architecture.txt Algorithm 1)
             "multimodal": (
-                args.mode == "multi"
-            ),  # multiモードではTrue, uniモードではFalse
-            "min_cluster_size": getattr(
-                args, "hdbscan_min_cluster_size", 2
-            ),  # HDBSCAN min_cluster_size
-            "min_samples": getattr(
-                args, "hdbscan_min_samples", 2
-            ),  # HDBSCAN min_samples
+                args.mode in {"multi", "reverse_uni", "reverse_multi"}
+            ),  # uniのみFalse（単一クラスタに切る）。reverseは「選択だけ逆転」なのでmixtureは保持。
+            "min_cluster_size": int(args.hdbscan_min_cluster_size),
+            "min_samples": int(args.hdbscan_min_samples),
         }
     else:
         goal_inference_cfg = None
@@ -842,15 +1055,15 @@ def main() -> None:
     last_checkpoint_episode = 0
     checkpoint_counter = 0  # Counter for checkpoint numbering
 
-    # E_warmup: uni/multi の GoalInference 開始タイミング
+    # E_warmup: goal推論モードの GoalInference 開始タイミング
     # - 追加学習（base_model_ckpt 指定）ではデフォルトで 0
     # - 初期値から 50,000ep で固定 HDBSCAN を使いたい場合も warmup_episodes=0 を指定
     if args.warmup_episodes is not None:
         E_warmup = int(args.warmup_episodes)
     else:
-        if args.base_model_ckpt is not None and args.mode in ["uni", "multi"]:
+        if args.base_model_ckpt is not None and args.mode in goal_modes:
             E_warmup = 0
-        elif args.mode in ["uni", "multi"]:
+        elif args.mode in goal_modes:
             E_warmup = 45000
         else:
             E_warmup = 0
@@ -1015,6 +1228,7 @@ def main() -> None:
             "episodes_per_worker": args.episodes_per_worker,
             "goal_inference_cfg": goal_inference_cfg,
             "episodes_done": episodes_done,  # 現在のエピソード数をworkerに渡す
+            "it": it,
             "E_warmup": E_warmup,  # Warmupエピソード数
         }
         for q in param_queues:
@@ -1092,8 +1306,8 @@ def main() -> None:
                         s_next=s_next_t,
                         r=r_t,
                         done=done_t,
-                        c_uni=c_t if args.mode == "uni" else None,
-                        c_multi=c_t if args.mode == "multi" else None,
+                        c_uni=c_t if args.mode in {"uni", "reverse_uni"} else None,
+                        c_multi=c_t if args.mode in {"multi", "reverse_multi"} else None,
                     )
 
                 # Aggregate for PPO (選択されたモードのみ)
@@ -1125,14 +1339,14 @@ def main() -> None:
                 opp_return_sum[m] += ep_ret_opp
                 opp_return_count[m] += 1
 
-                # クラスタ数統計（uni/multiモードのみ、アクションモードでは使用しない）
-                if args.mode in ["uni", "multi"] and "avg_num_clusters" in ep:
+                # クラスタ数統計（goal推論モードのみ）
+                if args.mode in goal_modes and "avg_num_clusters" in ep:
                     avg_clusters_ep = float(ep["avg_num_clusters"])
                     cluster_count_sum += avg_clusters_ep
                     cluster_count_count += 1
 
-                # Cluster stats per episode (uni/multi only)
-                if args.mode in ["uni", "multi"]:
+                # Cluster stats per episode (goal inference only)
+                if args.mode in goal_modes:
                     cluster_stats_rows.append(
                         {
                             "episode": int(
@@ -1156,35 +1370,26 @@ def main() -> None:
         # NOTE: Opponents are FIXED, so we skip PPO updates for them
 
         # --- PPO update for this iteration (選択されたモードのみ) ---
-        # バッチサイズ64に統一: 収集したデータから64サンプルをランダムに選択
+        # IMPORTANT:
+        # PPOTrainer in this repo computes GAE/returns assuming the batch is in time order
+        # (it uses dones[t] / dones[t+1] and values[t+1] as the "next step").
+        # Therefore, *randomly subsampling or shuffling individual transitions* breaks the
+        # temporal structure and leads to incorrect advantage estimates and degraded learning.
+        #
+        # To keep training comparable with `train_base_model_shared.py` and to ensure correct
+        # PPO updates, we feed the collected transitions in their original order.
         if len(iter_prey_states) > 0:
-            # バッチサイズ64でサンプリング（データが64未満の場合は全データを使用）
-            batch_size_ppo = min(args.batch_size, len(iter_prey_states))
-            if batch_size_ppo < len(iter_prey_states):
-                # ランダムサンプリング
-                indices = np.random.choice(
-                    len(iter_prey_states), size=batch_size_ppo, replace=False
-                )
-                sampled_states = [iter_prey_states[i] for i in indices]
-                sampled_actions = [iter_prey_actions[i] for i in indices]
-                sampled_logps = [iter_prey_logps[i] for i in indices]
-                sampled_rewards = [iter_prey_rewards[i] for i in indices]
-                sampled_dones = [iter_prey_dones[i] for i in indices]
-                if args.mode == "cond":
-                    sampled_a_opp_hat = [iter_prey_a_opp_hat[i] for i in indices]
-                else:  # uni or multi
-                    sampled_goals = [iter_prey_goals[i] for i in indices]
-            else:
-                # データが64未満の場合は全データを使用
-                sampled_states = iter_prey_states
-                sampled_actions = iter_prey_actions
-                sampled_logps = iter_prey_logps
-                sampled_rewards = iter_prey_rewards
-                sampled_dones = iter_prey_dones
-                if args.mode == "cond":
-                    sampled_a_opp_hat = iter_prey_a_opp_hat
-                else:  # uni or multi
-                    sampled_goals = iter_prey_goals
+            sampled_states = iter_prey_states
+            sampled_actions = iter_prey_actions
+            sampled_logps = iter_prey_logps
+            sampled_rewards = iter_prey_rewards
+            sampled_dones = iter_prey_dones
+            if args.mode == "cond":
+                sampled_a_opp_hat = iter_prey_a_opp_hat
+            elif args.mode == "uncond":
+                pass
+            else:  # uni or multi
+                sampled_goals = iter_prey_goals
 
             obs = torch.tensor(
                 np.asarray(sampled_states, dtype=np.float32), device=device
@@ -1220,6 +1425,9 @@ def main() -> None:
                         return self.base_policy(obs, self.a_opp_tensor)
 
                 policy_wrapper = CondPolicyWrapper(prey_policy, a_opp_tensor)
+            elif args.mode == "uncond":
+                # prey_policy is already π(a|s)
+                policy_wrapper = prey_policy
             else:  # uni or multi
                 goals_tensor = torch.tensor(
                     np.asarray(sampled_goals, dtype=np.float32), device=device

@@ -67,7 +67,13 @@ def parse_args() -> argparse.Namespace:
         "--hdbscan_min_samples",
         type=int,
         default=2,
-        help="HDBSCAN min_samples parameter",
+        help="DEPRECATED: ignored (min_samples is forced to equal min_cluster_size).",
+    )
+    parser.add_argument(
+        "--hdbscan_h",
+        type=int,
+        default=None,
+        help="HDBSCAN policy parameter h. Enforce min_cluster_size=min_samples=h.",
     )
     parser.add_argument(
         "--K_goal_max",
@@ -203,8 +209,10 @@ def _cluster_sizes_and_weights(
     if K < cfg.min_cluster_size:
         return [(np.zeros(state_dim, dtype=np.float32), 1.0)], [K], True
 
+    # Policy: min_samples = min_cluster_size
     clusterer = gi_mod.hdbscan.HDBSCAN(
-        min_cluster_size=cfg.min_cluster_size, min_samples=cfg.min_samples
+        min_cluster_size=int(cfg.min_cluster_size),
+        min_samples=int(cfg.min_cluster_size),
     )
     labels = clusterer.fit_predict(S_T)
     valid = labels >= 0
@@ -224,9 +232,7 @@ def _cluster_sizes_and_weights(
     for cid, cnt in zip(unique, counts):
         cid_int = int(cid)
         stability = persistence_by_id.get(cid_int, 1.0)
-        # Match training weight definition:
-        #   w_c ∝ s_c · log(1 + n_c)
-        w_raw = float(stability) * float(np.log1p(float(cnt)))
+        w_raw = float(stability)
         cluster_info.append((cid_int, int(cnt), float(w_raw)))
 
     cluster_info.sort(key=lambda x: x[2], reverse=True)
@@ -337,6 +343,10 @@ def main() -> None:
         opp.to(device)
 
     # Goal inference config
+    if args.hdbscan_h is not None:
+        h = int(args.hdbscan_h)
+    else:
+        h = int(args.hdbscan_min_cluster_size)
     cfg_goal = GoalInferenceConfig(
         rollout_depth=args.rollout_depth,
         num_rollouts=args.num_rollouts,
@@ -344,14 +354,14 @@ def main() -> None:
         n_opp_actions=opp_action_dim,
         multimodal=args.multimodal,
         K_goal_max=args.K_goal_max,
-        min_cluster_size=args.hdbscan_min_cluster_size,
-        min_samples=args.hdbscan_min_samples,
+        min_cluster_size=h,
+        min_samples=h,
     )
 
     # Run exactly one episode; print minimal per-step info
     print(
         f"\n[Tune HDBSCAN] 1-episode run | "
-        f"min_cluster_size={args.hdbscan_min_cluster_size}, min_samples={args.hdbscan_min_samples} | "
+        f"h={h} (min_cluster_size=min_samples) | "
         f"depth={args.rollout_depth}, num_rollouts={args.num_rollouts}, "
         f"K_goal_max={args.K_goal_max}, multimodal={args.multimodal}",
         flush=True,

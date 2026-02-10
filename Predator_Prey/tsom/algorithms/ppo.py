@@ -71,7 +71,10 @@ class PPOTrainer:
                 nonterminal = 0.0  # no bootstrap beyond last step
                 next_value = 0.0
             else:
-                nonterminal = 1.0 - dones[t + 1]
+                # `dones[t]` indicates whether step t ended an episode.
+                # Using dones[t] (not dones[t+1]) prevents leakage of advantages
+                # across episode boundaries when multiple episodes are concatenated.
+                nonterminal = 1.0 - dones[t]
                 next_value = values[t + 1]
 
             delta = rewards[t] + self.cfg.gamma * next_value * nonterminal - values[t]
